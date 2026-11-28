@@ -1,0 +1,5 @@
+[
+ {"id":"dia01","style":"minimal","bg":"bg/mount.jpg","verse":"Seja forte e corajoso! O Senhor, o seu Deus, estará com você por onde você andar.","ref":"Josué 1:9","size":58},
+ {"id":"dia02","style":"card","bg":"bg/mount.jpg","verse":"Não andem ansiosos por coisa alguma, mas em tudo, pela oração, apresentem seus pedidos a Deus.","ref":"Filipenses 4:6","size":42},
+ {"id":"dia03","style":"classic","bg":"bg/lion.jpg","verse":"Deus é o nosso refúgio e a nossa fortaleza, auxílio sempre presente na adversidade.","ref":"Salmo 46:1","size":66}
+]

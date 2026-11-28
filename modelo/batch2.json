@@ -1,0 +1,8 @@
+[
+ {"id":"dia04","style":"card","bg":"bg/lion.jpg","flip":true,"zoom":"170","pos":"62% 18%","verse":"Venham a mim, todos os que estão cansados e sobrecarregados, e eu darei descanso a vocês.","ref":"Mateus 11:28","size":42},
+ {"id":"dia05","style":"minimal","bg":"bg/mount.jpg","flip":true,"filter":"hue-rotate(-18deg) saturate(1.25) brightness(.95)","verse":"Os que esperam no Senhor renovam as suas forças. Voam alto como águias.","ref":"Isaías 40:31","size":60},
+ {"id":"dia06","style":"classic","bg":"bg/mount.jpg","pos":"center 20%","filter":"hue-rotate(185deg) saturate(.75) brightness(.9)","verse":"Sabemos que Deus age em todas as coisas para o bem daqueles que o amam.","ref":"Romanos 8:28","size":66},
+ {"id":"dia07","style":"minimal","bg":"bg/lion.jpg","zoom":"230","pos":"42% 14%","filter":"brightness(.85) contrast(1.05)","verse":"O Senhor está perto dos que têm o coração quebrantado.","ref":"Salmo 34:18","size":64},
+ {"id":"dia08","style":"card","bg":"bg/mount.jpg","zoom":"190","pos":"80% 12%","filter":"hue-rotate(-30deg) saturate(1.3)","verse":"As misericórdias do Senhor são inesgotáveis. Renovam-se cada manhã; grande é a sua fidelidade!","ref":"Lamentações 3:22-23","size":42},
+ {"id":"dia09","style":"classic","bg":"bg/lion.jpg","flip":true,"filter":"hue-rotate(-12deg) saturate(1.15) brightness(.92)","verse":"Eu sei os planos que tenho para vocês: planos de dar a vocês esperança e um futuro.","ref":"Jeremias 29:11","size":64}
+]
