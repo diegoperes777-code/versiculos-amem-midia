@@ -372,7 +372,6 @@ function ofertaPendencias(o, e) {
   if (!o.link) f.push("link de afiliada");
   else if (!o.link_confirmado) f.push("confirmar que o link saiu do painel oficial");
   if (!o.preco) f.push("preço conferido");
-  if (!o.imagem) f.push("foto");
   if (!o.categoria) f.push("categoria");
   if (!o.beneficio) f.push("benefício principal");
   if (o.validade && o.validade < agora()) f.push("validade vencida: conferir preço");
@@ -411,6 +410,111 @@ const CAMPOS_CATEGORIA = {
     { k: "material", r: "Material / acabamento" },
   ],
 };
+
+/* ----------------------------------------------------------------------
+   Puxar os dados direto da página do produto.
+   A loja é quem responde: o que ela não disser fica em branco, nunca
+   é inventado aqui.
+   ---------------------------------------------------------------------- */
+
+async function importarDoLink(link) {
+  const r = { ok: false, nome: "", imagem: "", preco: "", loja: "", aviso: "" };
+  const a = analisarLink(link, "");
+  if (!a.ok) { r.aviso = a.aviso; return r; }
+  r.loja = a.loja;
+
+  let html = "";
+  try {
+    const resp = await fetch(link, {
+      redirect: "follow",
+      headers: {
+        "user-agent": "Mozilla/5.0 (compatible; GarimpoBot/1.0; +https://garimpo.diegoperes777.workers.dev)",
+        "accept": "text/html,application/xhtml+xml",
+        "accept-language": "pt-BR,pt;q=0.9",
+      },
+    });
+    if (!resp.ok) {
+      r.aviso = "A loja respondeu " + resp.status + " para esse link. Preencha à mão.";
+      return r;
+    }
+    const inteiro = await resp.text();
+    /* só o cabeçalho: é onde moram as etiquetas, e o plano grátis dá 10 ms de CPU */
+    const fim = inteiro.indexOf("</head>");
+    html = inteiro.slice(0, fim > 0 ? fim : 150000);
+  } catch (e) {
+    r.aviso = "Não consegui abrir esse link daqui. Preencha à mão.";
+    return r;
+  }
+
+  r.nome = limparNome(meta(html, ["og:title", "twitter:title"]) || tagTitulo(html));
+  r.imagem = meta(html, ["og:image", "og:image:secure_url", "twitter:image"]);
+  r.preco = limparPreco(
+    meta(html, ["product:price:amount", "og:price:amount", "twitter:data1"]) || precoNoJson(html)
+  );
+
+  if (!r.nome && !r.imagem && !r.preco) {
+    r.aviso = "A loja não devolveu os dados do produto para o nosso robô. Preencha à mão.";
+    return r;
+  }
+  r.ok = true;
+  const faltou = [];
+  if (!r.nome) faltou.push("nome");
+  if (!r.preco) faltou.push("preço");
+  if (!r.imagem) faltou.push("foto");
+  if (faltou.length) r.aviso = "A loja não informou: " + faltou.join(", ") + ". Confira e complete.";
+  return r;
+}
+
+function meta(html, nomes) {
+  for (const n of nomes) {
+    const padroes = [
+      new RegExp('<meta[^>]+(?:property|name)=["\']' + n + '["\'][^>]*content=["\']([^"\']+)', "i"),
+      new RegExp('<meta[^>]+content=["\']([^"\']+)["\'][^>]*(?:property|name)=["\']' + n + '["\']', "i"),
+    ];
+    for (const p of padroes) {
+      const m = html.match(p);
+      if (m && m[1]) return desescapar(m[1].trim());
+    }
+  }
+  return "";
+}
+function tagTitulo(html) {
+  const m = html.match(/<title[^>]*>([^<]{3,300})<\/title>/i);
+  return m ? desescapar(m[1].trim()) : "";
+}
+function precoNoJson(html) {
+  const m = html.match(/"price"\s*:\s*"?([0-9]+[.,]?[0-9]*)"?/i);
+  return m ? m[1] : "";
+}
+function desescapar(t) {
+  return String(t)
+    /* as lojas escrevem acento como &#237; — sem isso o nome vem todo picado */
+    .replace(/&#x([0-9a-fA-F]+);/g, (m, h) => seguroDoCodigo(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (m, d) => seguroDoCodigo(parseInt(d, 10)))
+    .replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ").trim();
+}
+function seguroDoCodigo(n) {
+  try {
+    if (!isFinite(n) || n < 32 || n > 0x10ffff) return "";
+    return String.fromCodePoint(n);
+  } catch { return ""; }
+}
+function limparNome(t) {
+  let n = String(t || "");
+  n = n.split("|")[0].split(" - Shopee")[0].split(" | Shopee")[0].trim();
+  n = n.replace(/^(compre|comprar)\s+/i, "");
+  if (n.length > 70) {
+    const corte = n.slice(0, 70);
+    n = corte.slice(0, corte.lastIndexOf(" ") > 30 ? corte.lastIndexOf(" ") : 70).trim();
+  }
+  return n;
+}
+function limparPreco(t) {
+  const v = precoNumero(t);
+  return v ? v.toFixed(2).replace(".", ",") : "";
+}
 
 /* =======================================================================
    ROBÔ 3 — CRIAÇÃO
@@ -1235,6 +1339,11 @@ async function handleApi(p, url, request, env, ctx) {
     return jsonOk({ ok: true, id: o.id, pendencias: ofertaPendencias(o, e), aviso: a.ok ? "" : a.aviso });
   }
 
+  if (p === "/api/importar") {
+    const r = await importarDoLink((corpo.link || "").trim());
+    return jsonOk(r);
+  }
+
   if (p === "/api/oferta/apagar") {
     e.ofertas = e.ofertas.filter((o) => o.id !== corpo.id);
     e.campanhas = e.campanhas.filter((c) => c.oferta_id !== corpo.id);
@@ -1741,6 +1850,8 @@ function formOferta(){
   o+='<label>Loja</label><select id="f_loja">'+["shopee","mercadolivre","tiktokshop","outra"].map(function(l){return '<option value="'+l+'"'+(x.loja===l?" selected":"")+'>'+lojaNome(l)+'</option>';}).join("")+'</select>';
   o+='<label>Link de afiliada (cole exatamente como saiu do painel oficial)</label><input id="f_link" value="'+h(x.link||"")+'" placeholder="https://...">';
   o+='<div class="chk"><input type="checkbox" id="f_conf"'+(x.link_confirmado?" checked":"")+'><span>Confirmo que gerei este link na minha conta de afiliada, no painel oficial da loja.</span></div>';
+  o+='<button class="b sec" id="f_puxar">Puxar nome, preço e foto do link</button>';
+  o+='<div class="sub" id="f_status"></div>';
   o+='<div class="dupla"><div><label>Preço conferido</label><input id="f_preco" value="'+h(x.preco||"")+'" placeholder="39,90"></div>'+
      '<div><label>Categoria</label><select id="f_cat"><option value="">—</option>'+cats+'</select></div></div>';
   o+='<div class="dupla"><div><label>Preço de referência (só se der para verificar)</label><input id="f_ref" value="'+h(x.preco_ref||"")+'" placeholder="59,90"></div>'+
@@ -1763,6 +1874,29 @@ function ligarOfertas(){
   if(el("f_cancelar"))el("f_cancelar").onclick=function(){abrirForm=false;editando=null;pintar();};
   if(el("f_cat"))el("f_cat").onchange=function(){
     editando=coletarOferta();editando.categoria=this.value;abrirForm=true;pintar();
+  };
+  if(el("f_puxar"))el("f_puxar").onclick=function(){
+    var link=el("f_link").value.trim();
+    if(!link){alert("Cole o link de afiliada primeiro.");return;}
+    var b=this, st=el("f_status");
+    b.disabled=true;b.textContent="Buscando na loja...";
+    st.textContent="";
+    api("/api/importar",{link:link}).then(function(r){
+      b.disabled=false;b.textContent="Puxar nome, preço e foto do link";
+      var veio=[];
+      if(r.nome&&!el("f_nome").value){el("f_nome").value=r.nome;veio.push("nome");}
+      if(r.preco&&!el("f_preco").value){el("f_preco").value=r.preco;veio.push("preço");}
+      if(r.imagem&&!el("f_img").value){el("f_img").value=r.imagem;veio.push("foto");}
+      if(r.loja&&el("f_loja"))el("f_loja").value=r.loja;
+      var msg=[];
+      if(veio.length)msg.push("Preenchi: "+veio.join(", ")+". Confira na página do produto antes de salvar.");
+      else if(r.ok)msg.push("A loja respondeu, mas os campos já estavam preenchidos — não sobrescrevi nada.");
+      if(r.aviso)msg.push(r.aviso);
+      st.textContent=msg.join(" ");
+    }).catch(function(){
+      b.disabled=false;b.textContent="Puxar nome, preço e foto do link";
+      st.textContent="Não deu para buscar agora. Preencha à mão.";
+    });
   };
   if(el("f_salvar"))el("f_salvar").onclick=function(){
     var o=coletarOferta();
