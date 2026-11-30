@@ -440,7 +440,8 @@ function precoNumero(txt) {
 function precoBonito(txt) {
   const v = precoNumero(txt);
   if (!v) return String(txt || "").trim();
-  return "R$ " + v.toFixed(2).replace(".", ",");
+  const [reais, centavos] = v.toFixed(2).split(".");
+  return "R$ " + reais.replace(/\B(?=(\d{3})+(?!\d))/g, ".") + "," + centavos;
 }
 function descontoPct(o) {
   if (!temDescontoVerificavel(o)) return 0;
@@ -632,14 +633,15 @@ function idsNoTexto(t) {
 
 async function buscarNoMercadoLivre(ids) {
   if (!ids) return { erro: "sem código do produto" };
-  let j = null;
-  try {
-    const r = await fetch(ML_API + "/" + ids.tipo + "/" + ids.id, {
-      headers: { accept: "application/json", "user-agent": UA_ROBO },
-    });
-    if (!r.ok) return { erro: "resposta " + r.status };
-    j = await r.json();
-  } catch (e) { return { erro: "não consegui chamar a API" }; }
+  let j = null, ultimo = 0;
+  for (const cabecalho of [{ accept: "application/json" }, { accept: "application/json", "user-agent": UA_ROBO }]) {
+    try {
+      const r = await fetch(ML_API + "/" + ids.tipo + "/" + ids.id, { headers: cabecalho });
+      if (r.ok) { j = await r.json(); break; }
+      ultimo = r.status;
+    } catch (e) { ultimo = -1; }
+  }
+  if (!j) return { erro: ultimo === -1 ? "não consegui chamar a API" : "resposta " + ultimo };
   if (!j || (!j.title && !j.name)) return { erro: "a API não reconheceu " + ids.id };
 
   const fotos = j.pictures || (j.pictures === undefined && j.picture ? [j.picture] : []);
@@ -744,7 +746,11 @@ async function importarDoLink(link, env) {
     } catch {}
   }
   r.nome = titulo;
-  r.preco = limparPreco(oferta.price || oferta.lowPrice || meta(head, ["product:price:amount", "og:price:amount", "twitter:data1"]));
+  r.preco = limparPreco(
+    oferta.price || oferta.lowPrice ||
+    meta(head, ["product:price:amount", "og:price:amount", "twitter:data1"]) ||
+    precoNaPagina(html)
+  );
   if (!r.nome && !r.imagem && !r.preco) {
     r.aviso = "A loja não devolveu os dados do produto para o nosso robô. Preencha à mão.";
     return r;
@@ -775,6 +781,20 @@ function tagTitulo(html) {
   const m = html.match(/<title[^>]*>([^<]{3,300})<\/title>/i);
   return m ? desescapar(m[1].trim()) : "";
 }
+/* O Mercado Livre não mostra o preço nas etiquetas simples, mas ele
+   está na página: em etiqueta própria, no bloco de dados ou na marcação
+   visível, que separa reais e centavos em pedaços. */
+function precoNaPagina(html) {
+  let m = html.match(/<meta[^>]+itemprop=["']price["'][^>]*content=["']([0-9.,]+)/i)
+       || html.match(/<meta[^>]+content=["']([0-9.,]+)["'][^>]*itemprop=["']price["']/i);
+  if (m) return m[1];
+  m = html.match(/andes-money-amount__fraction[^>]*>\s*([0-9.]+)\s*<\/span>(?:[\s\S]{0,200}?andes-money-amount__cents[^>]*>\s*([0-9]{2}))?/i);
+  if (m) return m[1].replace(/\./g, "") + (m[2] ? "," + m[2] : "");
+  m = html.match(/"price"\s*:\s*"?([0-9]+(?:\.[0-9]{1,2})?)"?/);
+  if (m) return m[1];
+  return "";
+}
+
 function produtoEstruturado(html) {
   function produto(obj) {
     if (!obj || typeof obj !== "object") return null;
