@@ -2453,7 +2453,7 @@ summary{font-size:13px;color:#ee4d2d;cursor:pointer}
 </header>
 <main id="app"><div class="carregando">Carregando...</div></main>
 <script>
-var VIEWS=[["inicio","Início"],["vitrine","Vitrine"],["ofertas","Ofertas"],["campanhas","Campanhas"],["agenda","Calendário"],["comissoes","Comissões"],["marca","Marca"],["conexoes","Conexões"],["ajustes","Ajustes"]];
+var VIEWS=[["marca","Marca"],["inicio","Início"],["vitrine","Vitrine"],["ofertas","Ofertas"],["campanhas","Campanhas"],["agenda","Calendário"],["comissoes","Comissões"],["conexoes","Conexões"],["ajustes","Ajustes"]];
 var REDES=[
   ["Telegram","@ogarimpobr","https://t.me/ogarimpobr","#229ED9","canal dos achadinhos"],
   ["Instagram","@versiculosamem33","https://www.instagram.com/versiculosamem33","#C13584","Versículos Amém"],
@@ -2461,7 +2461,7 @@ var REDES=[
 ];
 var CANAIS=[["telegram","Telegram"],["vitrine","Vitrine"],["instagram","Instagram"],["tiktok","TikTok"],["whatsapp","WhatsApp"]];
 var MANUAIS={instagram:1,tiktok:1,whatsapp:1};
-var view="inicio", S=null, editando=null, rascunho=null, abrirForm=false, detalhesPuxados={};
+var view="marca", S=null, editando=null, rascunho=null, abrirForm=false, detalhesPuxados={};
 
 var K=new URLSearchParams(location.search).get("k")||"";
 try{ if(K) localStorage.setItem("garimpo_k",K); else K=localStorage.getItem("garimpo_k")||""; }catch(e){}
@@ -2906,6 +2906,9 @@ function vMarca(){
   o+='<a class="rede" href="/" target="_blank" rel="noopener" style="--cor:#ee4d2d">'+
      '<span class="barra"></span><span class="cresce"><b>Vitrine</b>'+
      '<span class="sub">todas as ofertas no ar</span></span><span class="seta">›</span></a>';
+  if(S.tarefas&&S.tarefas.length){
+    o+='<button class="b" id="iratarefas" style="margin-top:14px">Ver as '+S.tarefas.length+' que esperam você</button>';
+  }
   o+='<div class="card" style="margin-top:14px"><h2>Levar as redes junto</h2>'+
      '<p class="vazio">Copie este bloco e cole na bio do Instagram, do TikTok ou na descrição do canal.</p>'+
      '<pre id="blocobio">'+h(textoBio())+'</pre>'+
@@ -2920,6 +2923,8 @@ function textoBio(){
 function ligarMarca(){
   var b=el("cpbio");
   if(b)b.onclick=function(){copiar(textoBio(),this);};
+  var t=el("iratarefas");
+  if(t)t.onclick=function(){view="inicio";pintar();window.scrollTo(0,0);};
 }
 function vCampanhas(){
   var vivas=S.campanhas.filter(function(c){return c.status!=="descartada";});
