@@ -2366,6 +2366,20 @@ h1 span{color:#ee4d2d}
 .item .tit{font-size:15px;line-height:1.3}
 .acoes{display:flex;gap:8px;margin-top:12px}
 .acoes .b{flex:1;margin:0;width:auto;padding:10px 6px;font-size:13px}
+.camp .cab{display:flex;gap:12px;align-items:flex-start}
+.camp .cab .tag{flex:0 0 auto;margin-top:2px}
+.camp .cab .tit{font-size:15px;line-height:1.3}
+.passo{margin-top:12px;background:#fafafa;border:1px solid #f1f1f3;border-radius:12px;padding:12px}
+.passo .frase{margin:0 0 10px;font-size:13px;line-height:1.5;color:#2b2b2f}
+.passo label{margin-top:0}
+.passo .b{margin-bottom:0}
+.passo .b+.b,.passo .acoes{margin-top:8px}
+.passo .aviso{margin-top:0;margin-bottom:10px}
+.canalpend{display:flex;gap:10px;align-items:center;margin-top:10px;font-size:13px}
+.canalpend .b{flex:0 0 auto;margin:0;width:auto;padding:8px 14px;font-size:13px}
+.sub2{color:#6b6b70}
+details.tudo{margin-top:12px;border-top:1px solid #f1f1f3;padding-top:10px}
+details.tudo>summary{font-weight:600}
 .tabs{display:flex;gap:6px;overflow-x:auto;padding:12px 0 0;scrollbar-width:none}
 .tabs::-webkit-scrollbar{display:none}
 .tab{flex:0 0 auto;padding:9px 13px;border:0;background:#f1f1f3;color:#1d1d1f;border-radius:999px;font-size:14px}
@@ -2857,16 +2871,58 @@ function coletarOferta(){
 function vCampanhas(){
   if(!S.campanhas.length)return '<div class="card"><h2>Campanhas</h2><p class="vazio">Nenhuma campanha ainda. Em Ofertas, toque em “Campanha” para o robô de criação montar as peças.</p></div>';
   return S.campanhas.map(function(c){
+    var of=S.ofertas.filter(function(x){return x.id===c.oferta_id;})[0]||{};
     var st={rascunho:"al",aprovada:"ok",publicada:"ok",descartada:"no"}[c.status]||"";
-    var o='<div class="card"><h2>'+h(c.nome)+' <span class="tag '+st+'">'+h(c.status)+'</span></h2>';
-    if((c.pendencias||[]).length)o+='<div class="aviso">Falta antes de publicar: '+h(c.pendencias.join("; "))+'</div>';
+    var res=c.resultados||{};
+    var pubs=c.canais.filter(function(x){return res[x]&&res[x].status==="publicado";});
+    var falhou=c.canais.filter(function(x){return res[x]&&res[x].status==="falhou";});
+    var faltam=c.canais.filter(function(x){return MANUAIS[x]&&!(res[x]&&res[x].status==="publicado");});
+
+    var o='<div class="card camp">';
+    o+='<div class="cab">'+
+      (of.imagem?'<img class="minifoto" src="'+h(of.imagem)+'" alt="">':'<div class="minifoto"></div>')+
+      '<div class="cresce"><div class="tit">'+h(c.nome)+'</div>'+
+      '<div class="sub">'+h(precoCurto(of.preco))+' · '+h(lojaNome(of.loja))+' · '+c.canais.length+' canais</div></div>'+
+      '<span class="tag '+st+'">'+h(c.status)+'</span></div>';
+
+    o+='<div class="passo">';
+    if(c.status==="descartada"){
+      o+='<p class="frase">Campanha descartada.</p>';
+    }else if(c.status==="rascunho"){
+      if((c.pendencias||[]).length){
+        o+='<p class="frase">Antes de publicar, falta: '+h(c.pendencias.join("; "))+'</p>';
+      }else{
+        o+='<p class="frase">Pronta. Ao aprovar, o Garimpo publica sozinho no Telegram e na vitrine.</p>';
+      }
+      o+='<label>Publicar em (hora de '+h(S.fuso)+')</label><input type="datetime-local" data-qd="'+c.id+'" value="'+h(S.agora)+'">';
+      o+='<button class="b" data-ap="'+c.id+'">Aprovar campanha</button>';
+    }else{
+      if(pubs.length)o+='<p class="frase">No ar em '+h(pubs.map(nomeCanal).join(", "))+'.</p>';
+      if(falhou.length)o+='<div class="aviso">Não saiu em '+h(falhou.map(nomeCanal).join(", "))+'. Abra as peças abaixo para tentar de novo.</div>';
+      if(faltam.length){
+        o+='<p class="frase">Falta você postar em '+h(faltam.map(nomeCanal).join(" e "))+'. A peça já está pronta:</p>';
+        o+='<div class="acoes"><button class="b linha2 sec" data-story="'+c.id+'">Baixar Story</button>'+
+           '<button class="b linha2 sec" data-cp="tg|'+c.id+'">Copiar texto</button></div>';
+        o+=faltam.map(function(x){
+          var r=res[x];
+          return '<div class="canalpend"><div class="cresce"><b>'+nomeCanal(x)+'</b>'+
+            (r&&r.link?' · <a href="'+h(r.link)+'" target="_blank">abrir o link</a>':' · <span class="sub2">link sai ao aprovar</span>')+
+            '</div><button class="b linha2" data-ok="'+c.id+'|'+x+'">Já postei</button></div>';
+        }).join("");
+      }else if(!falhou.length){
+        o+='<p class="frase">Nada pendente aqui.</p>';
+      }
+    }
+    o+='</div>';
+
+    o+='<details class="tudo"><summary>Peças, canais e mais opções</summary>';
 
     o+='<h3>Canais</h3><div>';
     o+=CANAIS.map(function(ca){
       var marcado=c.canais.indexOf(ca[0])>=0;
-      var r=(c.resultados||{})[ca[0]];
+      var r=res[ca[0]];
       var info="";
-      if(r&&r.status==="publicado")info=' <span class="tag ok">publicado '+h(r.por?"por você":"")+'</span>';
+      if(r&&r.status==="publicado")info=' <span class="tag ok">publicado</span>';
       else if(r&&r.status==="aguardando_voce")info=' <span class="tag al">esperando você</span>';
       else if(r&&r.status==="falhou")info=' <span class="tag no">falhou: '+h(r.erro||"")+'</span>';
       return '<div class="chk"><input type="checkbox" data-can="'+c.id+'|'+ca[0]+'"'+(marcado?" checked":"")+'><span>'+ca[1]+info+'</span></div>';
@@ -2874,8 +2930,8 @@ function vCampanhas(){
     o+='</div>';
 
     o+='<h3>Telegram</h3><pre>'+h(c.pecas.telegram.texto)+'</pre><button class="b linha2 sec" data-cp="tg|'+c.id+'" style="margin-top:6px">Copiar texto</button>';
-
     o+='<button class="b sec" data-story="'+c.id+'">Baixar Story pronto (1080x1920)</button>';
+
     o+='<details><summary>Roteiro do TikTok e as cenas para filmar</summary>';
     o+='<pre>'+h(c.pecas.tiktok.legendas.join("\\n")+"\\n\\n"+c.pecas.tiktok.cenas.join("\\n")+"\\n\\n"+c.pecas.tiktok.chamada+"\\n"+c.pecas.tiktok.hashtags)+'</pre>';
     o+='<button class="b linha2 sec" data-cp="tt|'+c.id+'" style="margin-top:6px">Copiar roteiro</button></details>';
@@ -2888,23 +2944,11 @@ function vCampanhas(){
        '<button class="b linha2 sec" data-cp="wa|'+c.id+'" style="margin-top:6px">Copiar WhatsApp</button></details>';
 
     if(c.status==="rascunho"||c.status==="aprovada"){
-      o+='<h3>Publicar</h3>';
-      o+='<label>Quando (hora de '+h(S.fuso)+')</label><input type="datetime-local" data-qd="'+c.id+'" value="'+h(S.agora)+'">';
-      o+='<button class="b" data-ap="'+c.id+'">Aprovar campanha</button>';
+      o+='<h3>Mais opções</h3>';
       o+='<button class="b sec" data-tgap="'+c.id+'">Pedir aprovação no meu Telegram</button>';
-      o+='<button class="b perigo" data-ds="'+c.id+'">Descartar</button>';
+      o+='<button class="b perigo" data-ds="'+c.id+'">Descartar campanha</button>';
     }
-    var manuais=c.canais.filter(function(x){return MANUAIS[x];});
-    if(manuais.length&&c.status!=="descartada"){
-      o+='<h3>Conclusão manual</h3><p class="sub">Essas redes exigem que você finalize no app delas. A peça está pronta acima.</p>';
-      o+=manuais.map(function(x){
-        var r=(c.resultados||{})[x];
-        if(r&&r.status==="publicado")return '<div class="linha"><div class="cresce"><div class="tit">'+nomeCanal(x)+'</div><div class="sub">já marcado como publicado</div></div></div>';
-        return '<div class="linha"><div class="cresce"><div class="tit">'+nomeCanal(x)+'</div><div class="sub">'+(r&&r.link?'<a href="'+h(r.link)+'" target="_blank">link para usar na postagem</a>':"aprove primeiro para gerar o link")+'</div></div>'+
-          '<button class="b linha2 sec" data-ok="'+c.id+'|'+x+'">Concluir publicação</button></div>';
-      }).join("");
-    }
-    o+='</div>';
+    o+='</details></div>';
     return o;
   }).join("");
 }
