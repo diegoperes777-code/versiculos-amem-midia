@@ -609,6 +609,9 @@ async function importarDoLink(link, env) {
       r.aviso = "A API da Shopee não encontrou esse produto. Confira se as chaves estão certas ou preencha à mão.";
       return r;
     }
+    /* sem as chaves não adianta nem tentar: a Shopee não entrega nada a robô */
+    r.aviso = "A Shopee não entrega os dados do produto para nenhum robô — só dentro do navegador. Use a caixa “colar da loja”, aqui em cima. Quando as chaves da API entrarem, este botão passa a funcionar sozinho.";
+    return r;
   }
 
   let html = "";
@@ -1943,7 +1946,7 @@ summary{font-size:13px;color:#ee4d2d;cursor:pointer}
 var VIEWS=[["inicio","Início"],["ofertas","Ofertas"],["campanhas","Campanhas"],["agenda","Calendário"],["comissoes","Comissões"],["conexoes","Conexões"],["ajustes","Ajustes"]];
 var CANAIS=[["telegram","Telegram"],["vitrine","Vitrine"],["instagram","Instagram"],["tiktok","TikTok"],["whatsapp","WhatsApp"]];
 var MANUAIS={instagram:1,tiktok:1,whatsapp:1};
-var view="inicio", S=null, editando=null, abrirForm=false;
+var view="inicio", S=null, editando=null, rascunho=null, abrirForm=false;
 
 var K=new URLSearchParams(location.search).get("k")||"";
 try{ if(K) localStorage.setItem("garimpo_k",K); else K=localStorage.getItem("garimpo_k")||""; }catch(e){}
@@ -2085,19 +2088,17 @@ function lojaNome(l){
   return {shopee:"Shopee",mercadolivre:"Mercado Livre",tiktokshop:"TikTok Shop",outra:"Outra loja"}[l]||l||"—";
 }
 function formOferta(){
-  var x=editando||{detalhes:{},loja:"shopee",status:"ativa"};
+  var x=editando||rascunho||{detalhes:{},loja:"shopee",status:"ativa"};
   var cats=S.categorias.map(function(c){return '<option value="'+h(c.slug)+'"'+(x.categoria===c.slug?" selected":"")+'>'+h(c.nome)+'</option>';}).join("");
   var campos=(S.campos_categoria[x.categoria]||[]).map(function(d){
     var v=(x.detalhes||{})[d.k]||"";
     return '<label>'+h(d.r)+'</label><input data-det="'+h(d.k)+'" value="'+h(v)+'">';
   }).join("");
   var o='<div class="card"><h2>'+(editando?"Editar oferta":"Nova oferta")+'</h2>';
-  if(!editando){
-    o+='<label>Caminho rápido: colar da loja</label>';
-    o+='<textarea id="f_colar" placeholder="Na Shopee toque em Compartilhar e cole tudo aqui. Eu separo nome, preço e link."></textarea>';
-    o+='<button class="b sec" id="f_separar">Separar nome, preço e link</button>';
-    o+='<div class="sub" id="f_status2"></div>';
-  }
+  o+='<label>Caminho rápido: colar da loja</label>';
+  o+='<textarea id="f_colar" placeholder="Na Shopee toque em Compartilhe para Ganhar, copie tudo e cole aqui. Eu separo nome, preço e link.">'+h(x.colado||"")+'</textarea>';
+  o+='<button class="b sec" id="f_separar">Separar nome, preço e link</button>';
+  o+='<div class="sub" id="f_status2"></div>';
   o+='<label>Nome fácil de localizar na vitrine (o mesmo que você vai falar no vídeo)</label><input id="f_nome" value="'+h(x.nome||"")+'" placeholder="Organizador de Pia">';
   o+='<label>Loja</label><select id="f_loja">'+["shopee","mercadolivre","tiktokshop","outra"].map(function(l){return '<option value="'+l+'"'+(x.loja===l?" selected":"")+'>'+lojaNome(l)+'</option>';}).join("")+'</select>';
   o+='<label>Link de afiliada (cole exatamente como saiu do painel oficial)</label><input id="f_link" value="'+h(x.link||"")+'" placeholder="https://...">';
@@ -2123,10 +2124,17 @@ function formOferta(){
   return o;
 }
 function ligarOfertas(){
-  if(el("nova"))el("nova").onclick=function(){abrirForm=true;editando=null;pintar();};
-  if(el("f_cancelar"))el("f_cancelar").onclick=function(){abrirForm=false;editando=null;pintar();};
+  if(el("nova"))el("nova").onclick=function(){abrirForm=true;editando=null;rascunho=null;pintar();};
+  if(el("f_cancelar"))el("f_cancelar").onclick=function(){abrirForm=false;editando=null;rascunho=null;pintar();};
   if(el("f_cat"))el("f_cat").onchange=function(){
-    editando=coletarOferta();editando.categoria=this.value;abrirForm=true;pintar();
+    var atual=coletarOferta();
+    atual.categoria=this.value;
+    atual.consultado_em_input=el("f_quando").value;
+    atual.validade_input=el("f_val").value;
+    atual.colado=el("f_colar")?el("f_colar").value:"";
+    if(editando){ for(var k in atual) editando[k]=atual[k]; }
+    else rascunho=atual;
+    abrirForm=true;pintar();
   };
   if(el("f_separar"))el("f_separar").onclick=function(){
     var t=el("f_colar").value;
@@ -2170,16 +2178,17 @@ function ligarOfertas(){
     this.disabled=true;this.textContent="Salvando...";
     api("/api/oferta",{oferta:o}).then(function(r){
       if(r.aviso)alert(r.aviso);
-      abrirForm=false;editando=null;return carregar();
+      abrirForm=false;editando=null;rascunho=null;return carregar();
     });
   };
   if(el("f_apagar"))el("f_apagar").onclick=function(){
     if(!confirm("Apagar esta oferta e as campanhas dela?"))return;
-    api("/api/oferta/apagar",{id:editando.id}).then(function(){abrirForm=false;editando=null;return carregar();});
+    api("/api/oferta/apagar",{id:editando.id}).then(function(){abrirForm=false;editando=null;rascunho=null;return carregar();});
   };
   var eds=document.querySelectorAll("[data-ed]");
   for(var i=0;i<eds.length;i++)eds[i].onclick=function(){
     var id=this.getAttribute("data-ed");
+    rascunho=null;
     editando=S.ofertas.filter(function(x){return x.id===id;})[0];
     if(editando){
       editando.consultado_em_input=paraInput(editando.consultado_em);
