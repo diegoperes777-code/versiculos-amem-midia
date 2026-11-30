@@ -578,13 +578,83 @@ async function idsDoLinkShopee(link) {
 }
 
 /* ----------------------------------------------------------------------
+   API pública do Mercado Livre.
+   Não precisa de chave; quando ela responde, vem nome, preço, foto e
+   também as características do anúncio (tecido, cor, medidas).
+   Se ela recusar, o app volta a ler a página, como antes.
+   ---------------------------------------------------------------------- */
+
+const ML_API = "https://api.mercadolibre.com";
+
+function idsDoLinkML(url) {
+  const u = String(url || "");
+  let m = u.match(/\/p\/(MLB\d+)/i);
+  if (m) return { tipo: "products", id: m[1].toUpperCase() };
+  m = u.match(/(MLB)-?(\d{6,})/i);
+  if (m) return { tipo: "items", id: "MLB" + m[2] };
+  return null;
+}
+
+/* nomes que o Mercado Livre usa -> campos das nossas categorias */
+const DE_PARA_ML = {
+  material: "material", composicao: "tecido", tecido: "tecido",
+  cor: "cores", cores: "cores", "cor principal": "cores",
+  tamanho: "tamanho", medidas: "medidas", "medidas da embalagem": "medidas",
+  altura: "medidas", largura: "medidas", profundidade: "medidas",
+  capacidade: "capacidade", "numero de paginas": "paginas",
+  "quantidade de paginas": "paginas", idioma: "traducao",
+  "idade minima recomendada": "faixa_idade", "faixa etaria": "faixa_idade",
+};
+
+function semAcento(t) {
+  return String(t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+}
+
+function detalhesDoML(atributos) {
+  const d = {};
+  for (const a of atributos || []) {
+    const valor = a && (a.value_name || a.value_struct && a.value_struct.number);
+    if (!valor) continue;
+    const campo = DE_PARA_ML[semAcento(a.name)];
+    if (!campo) continue;
+    /* medidas podem vir em pedaços: altura, largura, profundidade */
+    d[campo] = d[campo] ? d[campo] + " x " + valor : String(valor);
+  }
+  return d;
+}
+
+async function buscarNoMercadoLivre(url) {
+  const ids = idsDoLinkML(url);
+  if (!ids) return null;
+  let j = null;
+  try {
+    const r = await fetch(ML_API + "/" + ids.tipo + "/" + ids.id, {
+      headers: { accept: "application/json", "user-agent": UA_ROBO },
+    });
+    if (!r.ok) return null;
+    j = await r.json();
+  } catch { return null; }
+  if (!j || (!j.title && !j.name)) return null;
+
+  const fotos = j.pictures || (j.pictures === undefined && j.picture ? [j.picture] : []);
+  const primeira = fotos && fotos[0];
+  const bb = j.buy_box_winner || {};
+  return {
+    nome: j.title || j.name || "",
+    preco: j.price || bb.price || "",
+    imagem: (primeira && (primeira.secure_url || primeira.url)) || j.thumbnail || "",
+    detalhes: detalhesDoML(j.attributes),
+  };
+}
+
+/* ----------------------------------------------------------------------
    Puxar os dados direto da página do produto.
    A loja é quem responde: o que ela não disser fica em branco, nunca
    é inventado aqui.
    ---------------------------------------------------------------------- */
 
 async function importarDoLink(link, env) {
-  const r = { ok: false, nome: "", imagem: "", preco: "", loja: "", comissao: "", via: "", aviso: "" };
+  const r = { ok: false, nome: "", imagem: "", preco: "", loja: "", comissao: "", via: "", detalhes: {}, aviso: "" };
   const a = analisarLink(link, "");
   if (!a.ok) { r.aviso = a.aviso; return r; }
   r.loja = a.loja;
@@ -606,6 +676,25 @@ async function importarDoLink(link, env) {
           if (r.ok) return r;
         }
       }
+    }
+  }
+
+  /* Mercado Livre: a API pública responde melhor que a página */
+  if (r.loja === "mercadolivre") {
+    let alvo = link;
+    try {
+      const resp = await fetch(link, { redirect: "follow", headers: { "user-agent": UA_ROBO } });
+      alvo = resp.url || link;
+    } catch {}
+    const ml = await buscarNoMercadoLivre(alvo);
+    if (ml) {
+      r.nome = limparNome(ml.nome);
+      r.preco = limparPreco(ml.preco);
+      r.imagem = ml.imagem || "";
+      r.detalhes = ml.detalhes || {};
+      r.via = "API pública do Mercado Livre";
+      r.ok = !!(r.nome || r.preco || r.imagem);
+      if (r.ok) return r;
     }
   }
 
@@ -1965,7 +2054,7 @@ summary{font-size:13px;color:#ee4d2d;cursor:pointer}
 var VIEWS=[["inicio","Início"],["ofertas","Ofertas"],["campanhas","Campanhas"],["agenda","Calendário"],["comissoes","Comissões"],["conexoes","Conexões"],["ajustes","Ajustes"]];
 var CANAIS=[["telegram","Telegram"],["vitrine","Vitrine"],["instagram","Instagram"],["tiktok","TikTok"],["whatsapp","WhatsApp"]];
 var MANUAIS={instagram:1,tiktok:1,whatsapp:1};
-var view="inicio", S=null, editando=null, rascunho=null, abrirForm=false;
+var view="inicio", S=null, editando=null, rascunho=null, abrirForm=false, detalhesPuxados={};
 
 var K=new URLSearchParams(location.search).get("k")||"";
 try{ if(K) localStorage.setItem("garimpo_k",K); else K=localStorage.getItem("garimpo_k")||""; }catch(e){}
@@ -2159,6 +2248,7 @@ function ligarImportacao(){
     automaticos={};
     el("f_conf").checked=false;
     el("f_loja").value=lojaDoLink(link);
+    detalhesPuxados={};
     status.textContent="";
   }
   function agendar(imediato){
@@ -2177,7 +2267,15 @@ function ligarImportacao(){
         if(!atual())return;
         preencher("f_nome",r.nome);preencher("f_preco",r.preco);preencher("f_img",r.imagem);
         if(r.loja)el("f_loja").value=r.loja;
-        status.textContent=[r.ok?"Confira os dados antes de salvar.":"",r.aviso||r.erro,r.comissao?"Comissão informada: "+r.comissao:""].filter(Boolean).join(" ");
+        var quantos=0;
+        if(r.detalhes){detalhesPuxados=r.detalhes;quantos=aplicarDetalhes();}
+        status.textContent=[
+          r.ok?"Confira os dados antes de salvar.":"",
+          r.via?"Veio da "+r.via+".":"",
+          quantos?("Também trouxe "+quantos+" caracteristica(s) do anúncio."):"",
+          r.aviso||r.erro,
+          r.comissao?"Comissão informada: "+r.comissao:""
+        ].filter(Boolean).join(" ");
         botao.disabled=false;
       }).catch(function(){
         if(atual()){botao.disabled=false;status.textContent="A busca falhou. Toque no botão para tentar novamente.";}
@@ -2197,7 +2295,7 @@ function ligarImportacao(){
   botao.onclick=function(){agendar(true);};
 }
 function ligarOfertas(){
-  if(el("nova"))el("nova").onclick=function(){abrirForm=true;editando=null;rascunho=null;pintar();};
+  if(el("nova"))el("nova").onclick=function(){abrirForm=true;editando=null;rascunho=null;detalhesPuxados={};pintar();};
   if(el("f_cancelar"))el("f_cancelar").onclick=function(){abrirForm=false;editando=null;rascunho=null;pintar();};
   if(el("f_cat"))el("f_cat").onchange=function(){
     var atual=coletarOferta();
@@ -2210,6 +2308,7 @@ function ligarOfertas(){
     abrirForm=true;pintar();
   };
   if(el("f_link")) ligarImportacao();
+  aplicarDetalhes();
   if(el("f_salvar"))el("f_salvar").onclick=function(){
     var o=coletarOferta();
     if(!o.nome){alert("Dê um nome para a oferta.");return;}
@@ -2407,6 +2506,17 @@ function ligarCampanhas(){
     if(!this.checked&&i2>=0)lista.splice(i2,1);
     api("/api/campanha/salvar",{id:c.id,canais:lista}).then(carregar);
   };
+}
+/* as características só aparecem depois que a categoria é escolhida,
+   então o que a loja mandou fica guardado e é aplicado quando os
+   campos existirem */
+function aplicarDetalhes(){
+  var ds=document.querySelectorAll("[data-det]"), n=0;
+  for(var i=0;i<ds.length;i++){
+    var k=ds[i].getAttribute("data-det");
+    if(detalhesPuxados[k]&&!ds[i].value){ds[i].value=detalhesPuxados[k];n++;}
+  }
+  return n;
 }
 function acharCamp(id){
   return S.campanhas.filter(function(x){return x.id===id;})[0];
