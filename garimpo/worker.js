@@ -58,6 +58,7 @@ export default {
       if (p === "/setup") return await handleSetup(url, env);
 
       if (p.startsWith("/img/")) return await handleImagem(p, env);
+      if (p === "/foto") return await handleFotoProxy(url);
       if (p === "/manifest.webmanifest") return manifesto();
       if (p === "/sw.js") return trabalhador();
       if (p === "/icone-192.png") return pngResposta(ICONE_192);
@@ -308,6 +309,37 @@ async function tg(env, metodo, corpo) {
     return await r.json();
   } catch (e) {
     return { ok: false, description: String(e && e.message ? e.message : e) };
+  }
+}
+
+/* Repasse de foto das lojas, só para o app conseguir desenhar o Story:
+   o navegador não deixa exportar uma imagem de outro endereço. Lista
+   fechada de lojas, para isto não virar um repassador aberto. */
+const FOTOS_PERMITIDAS = [
+  "mlstatic.com", "susercontent.com", "shopee.com.br", "tiktokcdn.com", "ibb.co", "imgur.com",
+];
+
+async function handleFotoProxy(url) {
+  const alvo = url.searchParams.get("u") || "";
+  let u;
+  try { u = new URL(alvo); } catch { return new Response("link inválido", { status: 400 }); }
+  if (u.protocol !== "https:") return new Response("só aceito https", { status: 400 });
+  const liberado = FOTOS_PERMITIDAS.some((h) => u.hostname === h || u.hostname.endsWith("." + h));
+  if (!liberado) return new Response("loja não permitida aqui", { status: 403 });
+  try {
+    const r = await fetch(u.toString(), { headers: { accept: "image/*" } });
+    if (!r.ok) return new Response("não achei a foto", { status: 404 });
+    const tipo = r.headers.get("content-type") || "image/jpeg";
+    if (!/^image\//.test(tipo)) return new Response("isso não é uma imagem", { status: 415 });
+    return new Response(r.body, {
+      headers: {
+        "content-type": tipo,
+        "cache-control": "public, max-age=86400",
+        "access-control-allow-origin": "*",
+      },
+    });
+  } catch {
+    return new Response("não consegui buscar a foto", { status: 502 });
   }
 }
 
@@ -2456,6 +2488,7 @@ function vCampanhas(){
 
     o+='<h3>Telegram</h3><pre>'+h(c.pecas.telegram.texto)+'</pre><button class="b linha2 sec" data-cp="tg|'+c.id+'" style="margin-top:6px">Copiar texto</button>';
 
+    o+='<button class="b sec" data-story="'+c.id+'">Baixar Story pronto (1080x1920)</button>';
     o+='<details><summary>Roteiro do TikTok e as cenas para filmar</summary>';
     o+='<pre>'+h(c.pecas.tiktok.legendas.join("\\n")+"\\n\\n"+c.pecas.tiktok.cenas.join("\\n")+"\\n\\n"+c.pecas.tiktok.chamada+"\\n"+c.pecas.tiktok.hashtags)+'</pre>';
     o+='<button class="b linha2 sec" data-cp="tt|'+c.id+'" style="margin-top:6px">Copiar roteiro</button></details>';
@@ -2518,6 +2551,10 @@ function ligarCampanhas(){
     this.textContent="Enviado ao Telegram";
     api("/api/campanha/acao",{id:this.getAttribute("data-tgap"),acao:"pedir_aprovacao_telegram"});
   };
+  var sts=document.querySelectorAll("[data-story]");
+  for(var q3=0;q3<sts.length;q3++)sts[q3].onclick=function(){
+    baixarStory(acharCamp(this.getAttribute("data-story")),this);
+  };
   var oks=document.querySelectorAll("[data-ok]");
   for(var n=0;n<oks.length;n++)oks[n].onclick=function(){
     var p=this.getAttribute("data-ok").split("|");
@@ -2542,6 +2579,91 @@ function aplicarDetalhes(){
     if(detalhesPuxados[k]&&!ds[i].value){ds[i].value=detalhesPuxados[k];n++;}
   }
   return n;
+}
+/* Story pronto: a foto do produto com nome, preço e a chamada da vitrine.
+   Sai como imagem para você postar com a sua música e a sua figurinha. */
+function fotoProxy(u){
+  if(!u)return "";
+  if(u.indexOf(S.origem)===0)return u;
+  return S.origem+"/foto?u="+encodeURIComponent(u);
+}
+function quebrarTexto(g,texto,largura,limite){
+  var palavras=String(texto||"").split(" "),linhas=[],atual="";
+  for(var i=0;i<palavras.length;i++){
+    var tenta=atual?atual+" "+palavras[i]:palavras[i];
+    if(g.measureText(tenta).width>largura&&atual){linhas.push(atual);atual=palavras[i];}
+    else atual=tenta;
+    if(linhas.length>=limite)break;
+  }
+  if(atual&&linhas.length<limite)linhas.push(atual);
+  return linhas;
+}
+function baixarStory(camp,bt){
+  var o=S.ofertas.filter(function(x){return x.id===camp.oferta_id;})[0];
+  if(!o){alert("Oferta não encontrada.");return;}
+  bt.disabled=true;bt.textContent="Montando...";
+  var cv=document.createElement("canvas");cv.width=1080;cv.height=1920;
+  var g=cv.getContext("2d");
+  function fundo(){
+    g.fillStyle="#ee4d2d";g.fillRect(0,0,1080,1920);
+    g.fillStyle="#ffffff";g.fillRect(60,250,960,1420);
+  }
+  function textos(){
+    g.textAlign="center";
+    g.fillStyle="#ffffff";g.font="600 44px system-ui,sans-serif";
+    g.fillText("GARIMPO",540,150);
+    g.fillStyle="#1d1d1f";g.font="700 62px system-ui,sans-serif";
+    var linhas=quebrarTexto(g,o.nome,860,3),y=1200;
+    for(var i=0;i<linhas.length;i++){g.fillText(linhas[i],540,y);y+=76;}
+    if(o.beneficio){
+      g.fillStyle="#3a3a3e";g.font="400 40px system-ui,sans-serif";
+      var lb=quebrarTexto(g,o.beneficio,840,2);
+      for(var j=0;j<lb.length;j++){g.fillText(lb[j],540,y+20);y+=52;}
+    }
+    g.fillStyle="#ee4d2d";g.font="800 96px system-ui,sans-serif";
+    g.fillText(precoTexto(o.preco),540,Math.min(y+120,1520));
+    g.fillStyle="#6b6b70";g.font="400 34px system-ui,sans-serif";
+    g.fillText("procure por",540,1600);
+    g.fillStyle="#1d1d1f";g.font="700 40px system-ui,sans-serif";
+    var ln=quebrarTexto(g,o.nome,900,1);
+    g.fillText(ln[0]||o.nome,540,1650);
+    g.fillStyle="#1d1d1f";g.font="600 36px system-ui,sans-serif";
+    g.fillText("no link da bio",540,1700);
+    g.fillStyle="#ffffff";g.font="400 28px system-ui,sans-serif";
+    g.fillText("Link de afiliada — eu recebo comissão, você não paga a mais",540,1790);
+  }
+  function exportar(){
+    cv.toBlob(function(b){
+      if(!b){bt.disabled=false;bt.textContent="Não consegui montar";return;}
+      var a=document.createElement("a");
+      a.href=URL.createObjectURL(b);
+      a.download="story-"+(o.nome||"oferta").replace(/[^a-zA-Z0-9]+/g,"-").toLowerCase()+".png";
+      document.body.appendChild(a);a.click();document.body.removeChild(a);
+      setTimeout(function(){URL.revokeObjectURL(a.href);},8000);
+      bt.disabled=false;bt.textContent="Baixar Story pronto (1080x1920)";
+    },"image/png");
+  }
+  fundo();
+  var img=new Image();
+  img.crossOrigin="anonymous";
+  img.onload=function(){
+    var lado=Math.min(img.width,img.height);
+    g.drawImage(img,(img.width-lado)/2,(img.height-lado)/2,lado,lado,120,310,840,840);
+    textos();exportar();
+  };
+  img.onerror=function(){
+    g.fillStyle="#f1f1f3";g.fillRect(120,310,840,840);
+    g.fillStyle="#9a9aa0";g.font="400 40px system-ui,sans-serif";g.textAlign="center";
+    g.fillText("sem foto",540,760);
+    textos();exportar();
+  };
+  if(o.imagem)img.src=fotoProxy(o.imagem);else img.onerror();
+}
+function precoTexto(p){
+  var v=Number(String(p||"").replace(/[^0-9,.-]/g,"").replace(/\\.(?=\\d{3}\\b)/g,"").replace(",","."));
+  if(!isFinite(v)||!v)return String(p||"");
+  var partes=v.toFixed(2).split(".");
+  return "R$ "+partes[0].replace(/\\B(?=(\\d{3})+(?!\\d))/g,".")+","+partes[1];
 }
 function acharCamp(id){
   return S.campanhas.filter(function(x){return x.id===id;})[0];
