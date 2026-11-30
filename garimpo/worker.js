@@ -365,7 +365,7 @@ const LOJAS = {
   },
   mercadolivre: {
     nome: "Mercado Livre",
-    hosts: ["mercadolivre.com.br", "www.mercadolivre.com.br", "mercadolivre.com", "produto.mercadolivre.com.br", "mercadolibre.com"],
+    hosts: ["meli.la", "mercadolivre.com.br", "www.mercadolivre.com.br", "mercadolivre.com", "produto.mercadolivre.com.br", "mercadolibre.com"],
     param_campanha: "",
     api: "exige aprovação no programa de afiliados",
   },
@@ -606,15 +606,10 @@ async function importarDoLink(link, env) {
           if (r.ok) return r;
         }
       }
-      r.aviso = "A API da Shopee não encontrou esse produto. Confira se as chaves estão certas ou preencha à mão.";
-      return r;
     }
-    /* sem as chaves não adianta nem tentar: a Shopee não entrega nada a robô */
-    r.aviso = "A Shopee não entrega os dados do produto para nenhum robô — só dentro do navegador. Use a caixa “colar da loja”, aqui em cima. Quando as chaves da API entrarem, este botão passa a funcionar sozinho.";
-    return r;
   }
 
-  let html = "";
+  let html = "", pagina = link;
   try {
     const resp = await fetch(link, {
       redirect: "follow",
@@ -629,20 +624,33 @@ async function importarDoLink(link, env) {
       return r;
     }
     const inteiro = await resp.text();
-    /* só o cabeçalho: é onde moram as etiquetas, e o plano grátis dá 10 ms de CPU */
-    const fim = inteiro.indexOf("</head>");
-    html = inteiro.slice(0, fim > 0 ? fim : 150000);
+    html = inteiro.slice(0, 1000000);
+    pagina = resp.url || link;
+    if (adivinharLoja(pagina) !== "outra") r.loja = adivinharLoja(pagina);
+
   } catch (e) {
     r.aviso = "Não consegui abrir esse link daqui. Preencha à mão.";
     return r;
   }
 
-  r.nome = limparNome(meta(html, ["og:title", "twitter:title"]) || tagTitulo(html));
-  r.imagem = meta(html, ["og:image", "og:image:secure_url", "twitter:image"]);
-  r.preco = limparPreco(
-    meta(html, ["product:price:amount", "og:price:amount", "twitter:data1"]) || precoNoJson(html)
-  );
-
+  const head = html.split(/<\/head\s*>/i, 1)[0].slice(0, 150000);
+  const produto = produtoEstruturado(html);
+  const titulo = limparNome(produto.name || meta(head, ["og:title", "twitter:title"]) || tagTitulo(head));
+  const oferta = (Array.isArray(produto.offers) ? produto.offers[0] : produto.offers) || {};
+  if (!titulo || /captcha|access denied|acesso negado|iniciar sess[aã]o|faça login|verify you are human|^shopee(?: brasil)?$|^mercado livre(?: brasil)?$|^tiktok(?: shop)?$/i.test(titulo)) {
+    r.aviso = "A loja não mostrou o anúncio. Cole o texto de Compartilhar para aproveitar os dados que aparecem nele.";
+    return r;
+  }
+  const foto = Array.isArray(produto.image) ? produto.image[0] : produto.image;
+  const imagem = (foto && (foto.url || foto.contentUrl || foto)) || meta(head, ["og:image", "twitter:image"]);
+  if (typeof imagem === "string" && imagem) {
+    try {
+      const url = new URL(imagem, pagina);
+      if (/^https?:$/.test(url.protocol)) r.imagem = url.href;
+    } catch {}
+  }
+  r.nome = titulo;
+  r.preco = limparPreco(oferta.price || oferta.lowPrice || meta(head, ["product:price:amount", "og:price:amount", "twitter:data1"]));
   if (!r.nome && !r.imagem && !r.preco) {
     r.aviso = "A loja não devolveu os dados do produto para o nosso robô. Preencha à mão.";
     return r;
@@ -673,9 +681,20 @@ function tagTitulo(html) {
   const m = html.match(/<title[^>]*>([^<]{3,300})<\/title>/i);
   return m ? desescapar(m[1].trim()) : "";
 }
-function precoNoJson(html) {
-  const m = html.match(/"price"\s*:\s*"?([0-9]+[.,]?[0-9]*)"?/i);
-  return m ? m[1] : "";
+function produtoEstruturado(html) {
+  function produto(obj) {
+    if (!obj || typeof obj !== "object") return null;
+    if (Array.isArray(obj)) {
+      for (const item of obj) { const p = produto(item); if (p) return p; }
+      return null;
+    }
+    if ([].concat(obj["@type"] || []).includes("Product")) return obj;
+    return produto(obj.mainEntity) || produto(obj["@graph"]);
+  }
+  for (const bloco of html.matchAll(/<script\b[^>]*\btype\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    try { const p = produto(JSON.parse(bloco[1])); if (p) return p; } catch {}
+  }
+  return {};
 }
 function desescapar(t) {
   return String(t)
@@ -1723,7 +1742,7 @@ function statusConexoes(e, temToken, temShopee) {
       },
       obs: temShopee
         ? "Chaves da API no ar: colar o link já traz nome, preço, foto e comissão da própria Shopee."
-        : "A API de afiliados exige aprovação. Até lá: gere o link no painel da Shopee e cole aqui — os parâmetros são preservados. Quando as chaves SHOPEE_APP_ID e SHOPEE_SECRET entrarem, isso vira automático sozinho.",
+        : "A API de afiliados exige aprovação. Até lá: gere o link no painel da Shopee e cole aqui — os parâmetros são preservados. Ao colar, o app busca os dados públicos. As chaves habilitam a consulta pela API oficial.",
     },
     {
       id: "mercadolivre", nome: "Mercado Livre Afiliados", via: "Painel oficial de afiliados",
@@ -2123,6 +2142,60 @@ function formOferta(){
   o+='</div>';
   return o;
 }
+function ligarImportacao(){
+  var campo=el("f_link"), colar=el("f_colar"), status=el("f_status");
+  var botao=el("f_puxar"), anterior=campo.value.trim(), automaticos={}, timer, versao=0;
+  function preencher(id,valor){
+    var entrada=el(id);
+    if(valor && !entrada.value){entrada.value=valor;automaticos[id]=entrada.value;}
+  }
+  function mudou(){
+    var link=campo.value.trim();
+    if(link===anterior)return;
+    anterior=link;
+    Object.keys(automaticos).forEach(function(id){
+      if(el(id).value===automaticos[id])el(id).value="";
+    });
+    automaticos={};
+    el("f_conf").checked=false;
+    el("f_loja").value=lojaDoLink(link);
+    status.textContent="";
+  }
+  function agendar(imediato){
+    clearTimeout(timer);
+    var vez=++versao, link=campo.value.trim();
+    mudou();
+    botao.disabled=false;
+    if(!link)return;
+    try{if(["https:","http:"].indexOf(new URL(link).protocol)<0)throw Error();}
+    catch(e){status.textContent="Cole um link completo da loja.";return;}
+    function atual(){return vez===versao && el("f_link")===campo && campo.value.trim()===link;}
+    function buscar(){
+      if(!atual())return;
+      botao.disabled=true;status.textContent="Buscando os dados do produto…";
+      api("/api/importar",{link:link}).then(function(r){
+        if(!atual())return;
+        preencher("f_nome",r.nome);preencher("f_preco",r.preco);preencher("f_img",r.imagem);
+        if(r.loja)el("f_loja").value=r.loja;
+        status.textContent=[r.ok?"Confira os dados antes de salvar.":"",r.aviso||r.erro,r.comissao?"Comissão informada: "+r.comissao:""].filter(Boolean).join(" ");
+        botao.disabled=false;
+      }).catch(function(){
+        if(atual()){botao.disabled=false;status.textContent="A busca falhou. Toque no botão para tentar novamente.";}
+      });
+    }
+    if(imediato)buscar();else timer=setTimeout(buscar,450);
+  }
+  function compartilhar(){
+    var r=separarTexto(colar.value);
+    if(r.link){campo.value=r.link;agendar(false);}
+    preencher("f_nome",r.nome);preencher("f_preco",r.preco);
+    el("f_status2").textContent=(r.link||r.nome||r.preco)?"Texto aproveitado. Confira a oferta.":"";
+  }
+  campo.oninput=function(){agendar(false);};
+  colar.oninput=compartilhar;
+  el("f_separar").onclick=compartilhar;
+  botao.onclick=function(){agendar(true);};
+}
 function ligarOfertas(){
   if(el("nova"))el("nova").onclick=function(){abrirForm=true;editando=null;rascunho=null;pintar();};
   if(el("f_cancelar"))el("f_cancelar").onclick=function(){abrirForm=false;editando=null;rascunho=null;pintar();};
@@ -2136,42 +2209,7 @@ function ligarOfertas(){
     else rascunho=atual;
     abrirForm=true;pintar();
   };
-  if(el("f_separar"))el("f_separar").onclick=function(){
-    var t=el("f_colar").value;
-    if(!t.trim()){alert("Cole primeiro o texto que a loja compartilhou.");return;}
-    var r=separarTexto(t), veio=[];
-    if(r.link){el("f_link").value=r.link;veio.push("link");if(el("f_loja"))el("f_loja").value=lojaDoLink(r.link);}
-    if(r.nome&&!el("f_nome").value){el("f_nome").value=r.nome;veio.push("nome");}
-    if(r.preco&&!el("f_preco").value){el("f_preco").value=r.preco;veio.push("preço");}
-    el("f_status2").textContent=veio.length
-      ? "Separei: "+veio.join(", ")+". Confira antes de salvar."
-      : "Não achei link, nome nem preço nesse texto.";
-  };
-  if(el("f_puxar"))el("f_puxar").onclick=function(){
-    var link=el("f_link").value.trim();
-    if(!link){alert("Cole o link de afiliada primeiro.");return;}
-    var b=this, st=el("f_status");
-    b.disabled=true;b.textContent="Buscando na loja...";
-    st.textContent="";
-    api("/api/importar",{link:link}).then(function(r){
-      b.disabled=false;b.textContent="Puxar nome, preço e foto do link";
-      var veio=[];
-      if(r.nome&&!el("f_nome").value){el("f_nome").value=r.nome;veio.push("nome");}
-      if(r.preco&&!el("f_preco").value){el("f_preco").value=r.preco;veio.push("preço");}
-      if(r.imagem&&!el("f_img").value){el("f_img").value=r.imagem;veio.push("foto");}
-      if(r.loja&&el("f_loja"))el("f_loja").value=r.loja;
-      var msg=[];
-      if(r.via)msg.push("Veio da "+r.via+".");
-      if(r.comissao)msg.push("Comissão informada: "+r.comissao+".");
-      if(veio.length)msg.push("Preenchi: "+veio.join(", ")+". Confira na página do produto antes de salvar.");
-      else if(r.ok)msg.push("A loja respondeu, mas os campos já estavam preenchidos — não sobrescrevi nada.");
-      if(r.aviso)msg.push(r.aviso);
-      st.textContent=msg.join(" ");
-    }).catch(function(){
-      b.disabled=false;b.textContent="Puxar nome, preço e foto do link";
-      st.textContent="Não deu para buscar agora. Preencha à mão.";
-    });
-  };
+  if(el("f_link")) ligarImportacao();
   if(el("f_salvar"))el("f_salvar").onclick=function(){
     var o=coletarOferta();
     if(!o.nome){alert("Dê um nome para a oferta.");return;}
@@ -2223,7 +2261,7 @@ function canaisDaOferta(of){
 function separarTexto(t){
   var r={link:"",preco:"",nome:""};
   var m=t.match(/https?:\\/\\/[^\\s"'<>]+/);
-  if(m)r.link=m[0].replace(/[.,;)\\]]+$/,"");
+  if(m)r.link=m[0]===t.trim()?m[0]:m[0].replace(/[.,;)\\]]+$/,"");
   var p=t.match(/R\\$\\s*([0-9][0-9.]*,[0-9]{2})/i)||t.match(/R\\$\\s*([0-9]+[.,]?[0-9]*)/i);
   if(p)r.preco=p[1];
   var linhas=t.split(/[\\n\\r]+/),cand="";
@@ -2246,6 +2284,7 @@ function lojaDoLink(u){
   var h2="";
   try{h2=new URL(u).hostname.toLowerCase();}catch(e){return "outra";}
   if(h2.indexOf("shopee")>=0||h2.indexOf("shp.ee")>=0)return "shopee";
+  if(h2==="meli.la")return "mercadolivre";
   if(h2.indexOf("mercadoli")>=0)return "mercadolivre";
   if(h2.indexOf("tiktok")>=0)return "tiktokshop";
   return "outra";
