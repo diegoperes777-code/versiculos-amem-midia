@@ -2359,7 +2359,13 @@ h1{margin:0;font-size:21px;letter-spacing:-.3px}
 h1 span{color:#ee4d2d}
 .bio{margin:2px 0 0;color:#6b6b70;font-size:13px}
 .quadro{width:100%;height:calc(100vh - 260px);min-height:420px;border:0;border-radius:16px;background:#fff;display:block}
-.minifoto{width:56px;height:56px;border-radius:12px;object-fit:cover;background:#f1f1f3;flex:0 0 auto}
+.minifoto{width:64px;height:64px;border-radius:12px;object-fit:cover;background:#f1f1f3;flex:0 0 auto}
+.item{padding:14px 0;border-top:1px solid #f1f1f3}
+.item:first-of-type{border-top:0;padding-top:4px}
+.item .topo{display:flex;gap:12px;align-items:flex-start}
+.item .tit{font-size:15px;line-height:1.3}
+.acoes{display:flex;gap:8px;margin-top:12px}
+.acoes .b{flex:1;margin:0;width:auto;padding:10px 6px;font-size:13px}
 .tabs{display:flex;gap:6px;overflow-x:auto;padding:12px 0 0;scrollbar-width:none}
 .tabs::-webkit-scrollbar{display:none}
 .tab{flex:0 0 auto;padding:9px 13px;border:0;background:#f1f1f3;color:#1d1d1f;border-radius:999px;font-size:14px}
@@ -2585,18 +2591,28 @@ function vOfertas(){
   if(!S.ofertas.length)o+='<p class="vazio">Nenhuma oferta ainda. Cadastre a primeira com o link que você gerou no painel da loja.</p>';
   o+=S.ofertas.map(function(x){
     var p=(x.pendencias||[]);
-    return '<div class="linha">'+
-      (x.imagem?'<img class="minifoto" src="'+h(x.imagem)+'" alt="">':'<div class="minifoto"></div>')+
-      '<div class="cresce"><div class="tit">'+h(x.nome)+'</div>'+
-      '<div class="sub">'+h(x.preco)+' · '+h(lojaNome(x.loja))+' · '+x.cliques+' cliques · '+h(x.status)+'</div>'+
-      (p.length?'<div class="mini"><span class="tag no">falta: '+h(p.join(", "))+'</span></div>':'<div class="mini"><span class="tag ok">pronta</span></div>')+
-      (x.preco_novo?'<div class="aviso">A loja está com '+h(x.preco_novo)+' agora (sua oferta diz '+h(x.preco)+'). <button class="b linha2" data-preco="'+h(x.id)+'" style="margin-top:6px">Aceitar '+h(x.preco_novo)+'</button></div>':'')+
-      '</div><div><button class="b linha2 sec" data-ed="'+h(x.id)+'">Editar</button>'+
-      '<button class="b linha2" data-camp="'+h(x.id)+'" style="margin-top:6px">Campanha</button>'+
-      '<button class="b linha2 sec" data-link="'+h(x.id)+'" style="margin-top:6px">Copiar link</button></div></div>';
+    return '<div class="item">'+
+      '<div class="topo">'+
+        (x.imagem?'<img class="minifoto" src="'+h(x.imagem)+'" alt="">':'<div class="minifoto"></div>')+
+        '<div class="cresce"><div class="tit">'+h(x.nome)+'</div>'+
+        '<div class="sub">'+h(precoCurto(x.preco))+' · '+h(lojaNome(x.loja))+' · '+x.cliques+' cliques</div>'+
+        (p.length?'<div class="mini"><span class="tag no">falta: '+h(p.join(", "))+'</span></div>'
+                 :'<div class="mini"><span class="tag ok">pronta</span>'+(x.destaque?'<span class="tag al">achado do dia</span>':'')+'</div>')+
+        '</div></div>'+
+      (x.preco_novo?'<div class="aviso">A loja está com '+h(precoCurto(x.preco_novo))+' agora. Sua oferta diz '+h(precoCurto(x.preco))+'.'+
+        '<button class="b" data-preco="'+h(x.id)+'" style="margin-top:8px">Aceitar '+h(precoCurto(x.preco_novo))+'</button></div>':'')+
+      '<div class="acoes">'+
+        '<button class="b linha2 sec" data-ed="'+h(x.id)+'">Editar</button>'+
+        '<button class="b linha2" data-camp="'+h(x.id)+'">Campanha</button>'+
+        '<button class="b linha2 sec" data-link="'+h(x.id)+'">Copiar link</button>'+
+      '</div></div>';
   }).join("");
   o+='</div>';
   return o;
+}
+function precoCurto(p){
+  var t=precoTexto(p);
+  return t||String(p||"sem preço");
 }
 function lojaNome(l){
   return {shopee:"Shopee",mercadolivre:"Mercado Livre",tiktokshop:"TikTok Shop",outra:"Outra loja"}[l]||l||"—";
@@ -2788,6 +2804,15 @@ function separarTexto(t){
     if(l.length>cand.length)cand=l;
   }
   cand=cand.split("|")[0].trim();
+  var corte=cand.toUpperCase().lastIndexOf("R$");
+  if(corte>8)cand=cand.slice(0,corte);
+  /* sem expressão regular aqui de propósito: o texto do app passa por
+     uma montagem que come as barras invertidas */
+  var sobras=" -,;:.|\t";
+  while(cand.length&&sobras.indexOf(cand.charAt(cand.length-1))>=0)cand=cand.slice(0,-1);
+  while(cand.length&&(cand.charCodeAt(cand.length-1)===8211||cand.charCodeAt(cand.length-1)===8212))cand=cand.slice(0,-1);
+  cand=cand.trim();
+  while(cand.length&&sobras.indexOf(cand.charAt(cand.length-1))>=0)cand=cand.slice(0,-1);
   if(cand.length>70){
     var corte=cand.slice(0,70);
     var esp=corte.lastIndexOf(" ");
