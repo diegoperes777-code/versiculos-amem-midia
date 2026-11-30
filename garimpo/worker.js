@@ -1900,6 +1900,20 @@ async function handleApi(p, url, request, env, ctx) {
     const r = await processarFila(env);
     return jsonOk({ ok: true, ...r });
   }
+  if (p === "/api/fila/antecipar") {
+    const f = e.fila.find((x) => x.id === corpo.id);
+    if (!f) return jsonOk({ ok: false, erro: "item não está mais na fila" });
+    f.quando = agora();
+    f.status = "espera";
+    f.erro = "";
+    f.adiado_por = "";
+    f.tentativas = 0;
+    const c = e.campanhas.find((x) => x.id === f.campanha_id);
+    registrar(e, "antecipado", `${c ? c.nome : "campanha"} (${nomeCanal(f.canal)}) trazido para agora por você.`);
+    await gravar(env, e);
+    const r = await processarFila(env);
+    return jsonOk({ ok: true, processou: r });
+  }
   if (p === "/api/fila/remover") {
     e.fila = e.fila.filter((f) => f.id !== corpo.id);
     await gravar(env, e);
@@ -3323,9 +3337,11 @@ function vAgenda(){
     var c=acharCamp(f.campanha_id);
     var tag=f.status==="revisar"?'<span class="tag no">pausado para revisão</span>'
       :(f.adiado_por==="limite"?'<span class="tag no">adiado pelo limite do dia</span>':'<span class="tag al">na fila</span>');
-    return '<div class="linha"><div class="cresce"><div class="tit">'+h(quandoTexto(f.quando))+' · '+nomeCanal(f.canal)+'</div>'+
+    return '<div class="item"><div class="topo"><div class="cresce"><div class="tit">'+h(quandoTexto(f.quando))+' · '+nomeCanal(f.canal)+'</div>'+
       '<div class="sub">'+h(c?c.nome:"campanha apagada")+(f.erro?" — "+h(f.erro):"")+'</div><div class="mini">'+tag+'</div></div>'+
-      '<button class="b linha2 perigo" data-rm="'+h(f.id)+'">Tirar</button></div>';
+      '</div>'+
+      '<div class="acoes"><button class="b linha2" data-ja="'+h(f.id)+'">Publicar agora</button>'+
+      '<button class="b linha2 sec perigo" data-rm="'+h(f.id)+'">Tirar da fila</button></div></div>';
   }).join("");
   o+='<button class="b" id="processar">Publicar o que já venceu agora</button>';
   o+='<div class="aviso">Com o Cron Trigger ligado na Cloudflare, a fila anda a cada 5 minutos mesmo com o app fechado. Sem ele, ela anda quando alguém abre a vitrine ou o painel.</div></div>';
@@ -3348,6 +3364,11 @@ function ligarAgenda(){
       alert(r.feito?("Publicado: "+r.feito):("Nada publicado agora"+(r.motivo?" ("+r.motivo+")":"")));
       return carregar();
     });
+  };
+  var js=document.querySelectorAll("[data-ja]");
+  for(var n=0;n<js.length;n++)js[n].onclick=function(){
+    this.disabled=true;this.textContent="Publicando...";
+    api("/api/fila/antecipar",{id:this.getAttribute("data-ja")}).then(carregar);
   };
   var rs=document.querySelectorAll("[data-rm]");
   for(var i=0;i<rs.length;i++)rs[i].onclick=function(){
