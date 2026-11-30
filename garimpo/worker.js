@@ -1048,6 +1048,14 @@ function publicadosHoje(e, canal) {
   return n;
 }
 
+/* a próxima janela do canal: amanhã, no primeiro horário configurado */
+function proximaJanela(e, canal) {
+  const hs = (((e.config.canais || {})[canal] || {}).horarios || []).slice().sort();
+  const amanha = dataLocalISO(agora() + 86400000);
+  const alvo = localParaEpoch(amanha + "T" + (hs[0] || "12:00"));
+  return alvo > agora() ? alvo : agora() + 6 * 3600000;
+}
+
 function agendar(e, campanhaId, canal, quando) {
   /* o supervisor evita duplicata: um item por campanha e canal */
   const existe = e.fila.find((f) => f.campanha_id === campanhaId && f.canal === canal &&
@@ -1056,6 +1064,7 @@ function agendar(e, campanhaId, canal, quando) {
     existe.quando = quando;
     existe.status = "espera";       // corrigiu a oferta? a peça volta para a fila
     existe.erro = "";
+    existe.adiado_por = "";
     existe.tentativas = 0;
     return existe;
   }
@@ -1094,9 +1103,13 @@ async function processarFila(env) {
     }
     const canalCfg = e.config.canais[item.canal] || {};
     if (!canalCfg.ativo) { item.status = "revisar"; item.erro = "canal desligado"; mudou = true; continue; }
-    if (publicadosHoje(e, item.canal) >= (canalCfg.limite_dia || 99)) {
-      item.quando = agora() + 6 * 3600000;    // tenta de novo em 6 horas
-      registrar(e, "limite", `Limite diário do ${item.canal} atingido; ${o.nome} remarcado.`);
+    const limite = canalCfg.limite_dia || 99;
+    if (publicadosHoje(e, item.canal) >= limite) {
+      /* o limite é por dia, então a próxima chance é amanhã, no horário do canal */
+      item.quando = proximaJanela(e, item.canal);
+      item.adiado_por = "limite";
+      item.erro = `o ${nomeCanal(item.canal)} já usou os ${limite} posts de hoje; remarcado para ${carimbo(item.quando)}`;
+      registrar(e, "limite", `Limite diário do ${item.canal} (${limite}) atingido; ${o.nome} remarcado para ${carimbo(item.quando)}.`);
       mudou = true;
       continue;
     }
@@ -1894,11 +1907,24 @@ async function handleApi(p, url, request, env, ctx) {
   }
 
   if (p === "/api/config") {
+    const limitesAntes = {};
+    for (const k of Object.keys(e.config.canais || {})) limitesAntes[k] = (e.config.canais[k] || {}).limite_dia || 0;
     e.config = { ...e.config, ...(corpo.config || {}) };
     if (corpo.config && corpo.config.canais) e.config.canais = { ...e.config.canais, ...corpo.config.canais };
+    /* levantou o limite de um canal? o que estava preso por ele volta para a fila agora */
+    let soltos = 0;
+    for (const f of e.fila) {
+      if (f.status !== "espera" || f.adiado_por !== "limite") continue;
+      const novo = (e.config.canais[f.canal] || {}).limite_dia || 0;
+      if (novo > (limitesAntes[f.canal] || 0) && publicadosHoje(e, f.canal) < novo) {
+        f.quando = agora(); f.erro = ""; f.adiado_por = ""; soltos++;
+      }
+    }
+    if (soltos) registrar(e, "limite", `${soltos} publicação(ões) liberada(s) pelo limite novo.`);
     registrar(e, "config", "Configuração alterada.");
     await gravar(env, e);
-    return jsonOk({ ok: true, config: e.config });
+    if (soltos && ctx && ctx.waitUntil) ctx.waitUntil(processarFila(env));
+    return jsonOk({ ok: true, config: e.config, soltos });
   }
   if (p === "/api/pausa") {
     e.config.pausa_total = !!corpo.valor;
@@ -3295,7 +3321,8 @@ function vAgenda(){
   if(!S.fila.length)o+='<p class="vazio">Nada na fila. Aprove uma campanha para ela entrar aqui.</p>';
   o+=S.fila.map(function(f){
     var c=acharCamp(f.campanha_id);
-    var tag=f.status==="revisar"?'<span class="tag no">pausado para revisão</span>':'<span class="tag al">na fila</span>';
+    var tag=f.status==="revisar"?'<span class="tag no">pausado para revisão</span>'
+      :(f.adiado_por==="limite"?'<span class="tag no">adiado pelo limite do dia</span>':'<span class="tag al">na fila</span>');
     return '<div class="linha"><div class="cresce"><div class="tit">'+h(quandoTexto(f.quando))+' · '+nomeCanal(f.canal)+'</div>'+
       '<div class="sub">'+h(c?c.nome:"campanha apagada")+(f.erro?" — "+h(f.erro):"")+'</div><div class="mini">'+tag+'</div></div>'+
       '<button class="b linha2 perigo" data-rm="'+h(f.id)+'">Tirar</button></div>';
