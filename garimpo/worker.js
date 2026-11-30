@@ -2346,6 +2346,8 @@ function renderPainel() {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Garimpo</title>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@600;800&display=swap">
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#ee4d2d">
 <meta name="mobile-web-app-capable" content="yes">
@@ -2385,6 +2387,16 @@ details.tudo>summary{font-weight:600}
 .secao{font-size:12px;color:#6b6b70;text-transform:uppercase;letter-spacing:.5px;font-weight:600;margin:6px 2px -4px;display:flex;align-items:center;gap:6px}
 .secao span{background:#e8e8ec;color:#4a4a50;border-radius:999px;padding:1px 7px;font-size:11px;letter-spacing:0}
 .secao:first-child{margin-top:0}
+.selo{background:linear-gradient(145deg,#ff6a45,#ee4d2d 45%,#c93b1d);border-radius:20px;padding:30px 20px 26px;text-align:center;color:#fff;box-shadow:0 10px 24px rgba(201,59,29,.28)}
+.selo img{width:68px;height:68px;border-radius:18px;background:#fff;padding:6px;box-sizing:border-box}
+.selo .nome{font-family:'Outfit','Poppins','Segoe UI',system-ui,sans-serif;font-weight:800;font-size:46px;line-height:1;letter-spacing:-.035em;margin-top:14px}
+.selo .lema{font-size:13px;letter-spacing:.14em;text-transform:uppercase;opacity:.9;margin-top:10px}
+.rede{display:flex;align-items:center;gap:12px;background:#fff;border-radius:14px;padding:14px 14px 14px 0;margin-top:8px;text-decoration:none;color:inherit;overflow:hidden}
+.rede .barra{width:6px;align-self:stretch;background:var(--cor);border-radius:0 6px 6px 0;flex:0 0 auto}
+.rede b{display:block;font-size:15px}
+.rede .sub{margin-top:2px}
+.rede .seta{color:#c6c6cc;font-size:22px;line-height:1;flex:0 0 auto}
+.marcanome{font-family:'Outfit','Poppins','Segoe UI',system-ui,sans-serif;font-weight:800;letter-spacing:-.02em}
 .tabs{display:flex;gap:6px;overflow-x:auto;padding:12px 0 0;scrollbar-width:none}
 .tabs::-webkit-scrollbar{display:none}
 .tab{flex:0 0 auto;padding:9px 13px;border:0;background:#f1f1f3;color:#1d1d1f;border-radius:999px;font-size:14px}
@@ -2432,7 +2444,7 @@ summary{font-size:13px;color:#ee4d2d;cursor:pointer}
   <div class="perfil">
     <img src="/icone-192.png" alt="Garimpo">
     <div class="cresce">
-      <h1>Garimpo</h1>
+      <h1 class="marcanome">Garimpo</h1>
       <p class="bio" id="bio">carregando…</p>
     </div>
     <button id="btpausa" class="b linha2 sec">...</button>
@@ -2441,7 +2453,12 @@ summary{font-size:13px;color:#ee4d2d;cursor:pointer}
 </header>
 <main id="app"><div class="carregando">Carregando...</div></main>
 <script>
-var VIEWS=[["inicio","Início"],["vitrine","Vitrine"],["ofertas","Ofertas"],["campanhas","Campanhas"],["agenda","Calendário"],["comissoes","Comissões"],["conexoes","Conexões"],["ajustes","Ajustes"]];
+var VIEWS=[["inicio","Início"],["vitrine","Vitrine"],["ofertas","Ofertas"],["campanhas","Campanhas"],["agenda","Calendário"],["comissoes","Comissões"],["marca","Marca"],["conexoes","Conexões"],["ajustes","Ajustes"]];
+var REDES=[
+  ["Telegram","@ogarimpobr","https://t.me/ogarimpobr","#229ED9","canal dos achadinhos"],
+  ["Instagram","@versiculosamem33","https://www.instagram.com/versiculosamem33","#C13584","Versículos Amém"],
+  ["TikTok","@versiculosamem","https://www.tiktok.com/@versiculosamem","#010101","Versículos Amém"]
+];
 var CANAIS=[["telegram","Telegram"],["vitrine","Vitrine"],["instagram","Instagram"],["tiktok","TikTok"],["whatsapp","WhatsApp"]];
 var MANUAIS={instagram:1,tiktok:1,whatsapp:1};
 var view="inicio", S=null, editando=null, rascunho=null, abrirForm=false, detalhesPuxados={};
@@ -2513,10 +2530,11 @@ function pintarPausa(){
 }
 function pintar(){
   pintarTabs(); pintarPausa();
-  var f={inicio:vInicio,vitrine:vVitrine,ofertas:vOfertas,campanhas:vCampanhas,agenda:vAgenda,comissoes:vComissoes,conexoes:vConexoes,ajustes:vAjustes}[view];
+  var f={inicio:vInicio,vitrine:vVitrine,ofertas:vOfertas,campanhas:vCampanhas,agenda:vAgenda,comissoes:vComissoes,marca:vMarca,conexoes:vConexoes,ajustes:vAjustes}[view];
   el("app").innerHTML=f();
   if(f===vOfertas)ligarOfertas();
   if(f===vCampanhas)ligarCampanhas();
+  if(f===vMarca)ligarMarca();
   if(f===vAgenda)ligarAgenda();
   if(f===vComissoes)ligarComissoes();
   if(f===vConexoes)ligarConexoes();
@@ -2873,6 +2891,36 @@ function coletarOferta(){
 }
 
 /* ---------------- campanhas ---------------- */
+function vMarca(){
+  var o='<div class="selo">'+
+    '<img src="/icone-512.png" alt="">'+
+    '<div class="nome">Garimpo</div>'+
+    '<div class="lema">achadinhos garimpados todo dia</div></div>';
+  o+='<div class="secao">Onde me achar</div>';
+  o+=REDES.map(function(r){
+    return '<a class="rede" href="'+h(r[2])+'" target="_blank" rel="noopener" style="--cor:'+h(r[3])+'">'+
+      '<span class="barra"></span>'+
+      '<span class="cresce"><b>'+h(r[0])+'</b><span class="sub">'+h(r[1])+' · '+h(r[4])+'</span></span>'+
+      '<span class="seta">›</span></a>';
+  }).join("");
+  o+='<a class="rede" href="/" target="_blank" rel="noopener" style="--cor:#ee4d2d">'+
+     '<span class="barra"></span><span class="cresce"><b>Vitrine</b>'+
+     '<span class="sub">todas as ofertas no ar</span></span><span class="seta">›</span></a>';
+  o+='<div class="card" style="margin-top:14px"><h2>Levar as redes junto</h2>'+
+     '<p class="vazio">Copie este bloco e cole na bio do Instagram, do TikTok ou na descrição do canal.</p>'+
+     '<pre id="blocobio">'+h(textoBio())+'</pre>'+
+     '<button class="b sec" id="cpbio">Copiar o bloco</button></div>';
+  return o;
+}
+function textoBio(){
+  var l=REDES.map(function(r){return r[0]+": "+r[1]+" — "+r[2];});
+  l.push("Vitrine: "+location.origin+"/");
+  return "Garimpo — achadinhos garimpados todo dia\\n\\n"+l.join("\\n");
+}
+function ligarMarca(){
+  var b=el("cpbio");
+  if(b)b.onclick=function(){copiar(textoBio(),this);};
+}
 function vCampanhas(){
   var vivas=S.campanhas.filter(function(c){return c.status!=="descartada";});
   if(!vivas.length)return '<div class="card"><h2>Campanhas</h2><p class="vazio">Nenhuma campanha ainda. Em Ofertas, toque em “Campanha” para o robô de criação montar as peças.</p></div>';
