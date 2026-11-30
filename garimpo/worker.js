@@ -623,18 +623,24 @@ function detalhesDoML(atributos) {
   return d;
 }
 
-async function buscarNoMercadoLivre(url) {
-  const ids = idsDoLinkML(url);
-  if (!ids) return null;
+/* o código do produto também mora dentro da página, e é por ali que a
+   gente acha quando o endereço final não volta do redirecionamento */
+function idsNoTexto(t) {
+  const m = String(t || "").match(/\bMLB-?(\d{8,})\b/);
+  return m ? { tipo: "items", id: "MLB" + m[1] } : null;
+}
+
+async function buscarNoMercadoLivre(ids) {
+  if (!ids) return { erro: "sem código do produto" };
   let j = null;
   try {
     const r = await fetch(ML_API + "/" + ids.tipo + "/" + ids.id, {
       headers: { accept: "application/json", "user-agent": UA_ROBO },
     });
-    if (!r.ok) return null;
+    if (!r.ok) return { erro: "resposta " + r.status };
     j = await r.json();
-  } catch { return null; }
-  if (!j || (!j.title && !j.name)) return null;
+  } catch (e) { return { erro: "não consegui chamar a API" }; }
+  if (!j || (!j.title && !j.name)) return { erro: "a API não reconheceu " + ids.id };
 
   const fotos = j.pictures || (j.pictures === undefined && j.picture ? [j.picture] : []);
   const primeira = fotos && fotos[0];
@@ -679,25 +685,6 @@ async function importarDoLink(link, env) {
     }
   }
 
-  /* Mercado Livre: a API pública responde melhor que a página */
-  if (r.loja === "mercadolivre") {
-    let alvo = link;
-    try {
-      const resp = await fetch(link, { redirect: "follow", headers: { "user-agent": UA_ROBO } });
-      alvo = resp.url || link;
-    } catch {}
-    const ml = await buscarNoMercadoLivre(alvo);
-    if (ml) {
-      r.nome = limparNome(ml.nome);
-      r.preco = limparPreco(ml.preco);
-      r.imagem = ml.imagem || "";
-      r.detalhes = ml.detalhes || {};
-      r.via = "API pública do Mercado Livre";
-      r.ok = !!(r.nome || r.preco || r.imagem);
-      if (r.ok) return r;
-    }
-  }
-
   let html = "", pagina = link;
   try {
     const resp = await fetch(link, {
@@ -720,6 +707,24 @@ async function importarDoLink(link, env) {
   } catch (e) {
     r.aviso = "Não consegui abrir esse link daqui. Preencha à mão.";
     return r;
+  }
+
+  /* Mercado Livre: a API pública traz o preço e as características que a
+     página não mostra. O código do produto vem do endereço final ou,
+     quando ele não volta do redirecionamento, de dentro da página. */
+  if (r.loja === "mercadolivre") {
+    const ids = idsDoLinkML(pagina) || idsDoLinkML(link) || idsNoTexto(html);
+    const ml = await buscarNoMercadoLivre(ids);
+    if (ml && !ml.erro) {
+      r.nome = limparNome(ml.nome);
+      r.preco = limparPreco(ml.preco);
+      r.imagem = ml.imagem || "";
+      r.detalhes = ml.detalhes || {};
+      r.via = "API pública do Mercado Livre";
+      r.ok = !!(r.nome || r.preco || r.imagem);
+      if (r.ok) return r;
+    }
+    if (ml && ml.erro) r.aviso = "Mercado Livre pela API: " + ml.erro + ". Usei o que a página mostrou. ";
   }
 
   const head = html.split(/<\/head\s*>/i, 1)[0].slice(0, 150000);
@@ -749,7 +754,7 @@ async function importarDoLink(link, env) {
   if (!r.nome) faltou.push("nome");
   if (!r.preco) faltou.push("preço");
   if (!r.imagem) faltou.push("foto");
-  if (faltou.length) r.aviso = "A loja não informou: " + faltou.join(", ") + ". Confira e complete.";
+  if (faltou.length) r.aviso = (r.aviso || "") + "A loja não informou: " + faltou.join(", ") + ". Confira e complete.";
   return r;
 }
 
