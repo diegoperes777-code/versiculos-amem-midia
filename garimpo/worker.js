@@ -2213,16 +2213,15 @@ function canaisDaOferta(of){
    misturados. Aqui a gente separa sem inventar nada. */
 function separarTexto(t){
   var r={link:"",preco:"",nome:""};
-  var m=t.match(/https?:\/\/[^\s"'<>]+/);
-  if(m)r.link=m[0].replace(/[.,;)\]]+$/,"");
-  var p=t.match(/R\$\s*([0-9][0-9.]*,[0-9]{2})/i)||t.match(/R\$\s*([0-9]+[.,]?[0-9]*)/i);
+  var m=t.match(/https?:\\/\\/[^\\s"'<>]+/);
+  if(m)r.link=m[0].replace(/[.,;)\\]]+$/,"");
+  var p=t.match(/R\\$\\s*([0-9][0-9.]*,[0-9]{2})/i)||t.match(/R\\$\\s*([0-9]+[.,]?[0-9]*)/i);
   if(p)r.preco=p[1];
-  var linhas=t.split(/[\n\r]+/),cand="";
+  var linhas=t.split(/[\\n\\r]+/),cand="";
   for(var i=0;i<linhas.length;i++){
-    var l=linhas[i].replace(/https?:\/\/[^\s]+/g,"").replace(/R\$\s*[0-9][0-9.,]*/gi,"").trim();
-    l=l.replace(/^[-–•*\s]+/,"").trim();
+    var l=linhas[i].replace(/https?:\\/\\/[^\\s]+/g,"").replace(/R\\$\\s*[0-9][0-9.,]*/gi,"").trim();
+    l=l.replace(/^[-\\u2013\\u2022*\\s]+/,"").trim();
     if(l.length<6)continue;
-    if(/^(compre|confira|ofertas?|frete gr[áa]tis|cupom)\b/i.test(l)&&l.length<25)continue;
     if(l.length>cand.length)cand=l;
   }
   cand=cand.split("|")[0].trim();
@@ -2237,9 +2236,9 @@ function separarTexto(t){
 function lojaDoLink(u){
   var h2="";
   try{h2=new URL(u).hostname.toLowerCase();}catch(e){return "outra";}
-  if(/shopee|shp\.ee/.test(h2))return "shopee";
-  if(/mercadoli/.test(h2))return "mercadolivre";
-  if(/tiktok/.test(h2))return "tiktokshop";
+  if(h2.indexOf("shopee")>=0||h2.indexOf("shp.ee")>=0)return "shopee";
+  if(h2.indexOf("mercadoli")>=0)return "mercadolivre";
+  if(h2.indexOf("tiktok")>=0)return "tiktokshop";
   return "outra";
 }
 function paraInput(ms){
