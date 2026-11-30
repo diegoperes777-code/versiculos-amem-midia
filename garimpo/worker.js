@@ -58,6 +58,7 @@ export default {
       if (p === "/setup") return await handleSetup(url, env);
 
       if (p === "/manifest.webmanifest") return manifesto();
+      if (p === "/sw.js") return trabalhador();
       if (p === "/icone-192.png") return pngResposta(ICONE_192);
       if (p === "/icone-512.png") return pngResposta(ICONE_512);
       if (p === "/icone-mask.png") return pngResposta(ICONE_MASK);
@@ -114,6 +115,20 @@ function pngResposta(b64) {
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return new Response(bytes, {
     headers: { "content-type": "image/png", "cache-control": "public, max-age=604800" },
+  });
+}
+
+/* O Chrome só oferece "Instalar app" quando existe um service worker.
+   Este não guarda nada em cache de propósito: assim o app nunca abre
+   uma versão velha depois que eu publico uma correção. */
+function trabalhador() {
+  const js = [
+    'self.addEventListener("install", function (e) { self.skipWaiting(); });',
+    'self.addEventListener("activate", function (e) { e.waitUntil(self.clients.claim()); });',
+    'self.addEventListener("fetch", function (e) { e.respondWith(fetch(e.request)); });',
+  ].join("\n");
+  return new Response(js, {
+    headers: { "content-type": "application/javascript; charset=utf-8", "cache-control": "no-cache" },
   });
 }
 
@@ -2353,6 +2368,7 @@ function ligarAjustes(){
 }
 
 carregar();
+if("serviceWorker" in navigator){try{navigator.serviceWorker.register("/sw.js");}catch(e){}}
 </script>
 </body></html>`;
 }
