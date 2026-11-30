@@ -258,6 +258,8 @@ async function gravar(env, e) {
   /* o plano grátis dá 10 ms de CPU por execução: estado enxuto = app rápido */
   if (e.log.length > 150) e.log = e.log.slice(-150);
   if (e.pedidos.length > 1500) e.pedidos = e.pedidos.slice(-1500);
+  /* descartada não volta: sai do estado em vez de ficar ocupando a tela */
+  e.campanhas = e.campanhas.filter((c) => c.status !== "descartada");
   if (e.campanhas.length > 120) e.campanhas = e.campanhas.slice(0, 120);
   try {
     const paraSalvar = { ...e };
@@ -2380,6 +2382,9 @@ h1 span{color:#ee4d2d}
 .sub2{color:#6b6b70}
 details.tudo{margin-top:12px;border-top:1px solid #f1f1f3;padding-top:10px}
 details.tudo>summary{font-weight:600}
+.secao{font-size:12px;color:#6b6b70;text-transform:uppercase;letter-spacing:.5px;font-weight:600;margin:6px 2px -4px;display:flex;align-items:center;gap:6px}
+.secao span{background:#e8e8ec;color:#4a4a50;border-radius:999px;padding:1px 7px;font-size:11px;letter-spacing:0}
+.secao:first-child{margin-top:0}
 .tabs{display:flex;gap:6px;overflow-x:auto;padding:12px 0 0;scrollbar-width:none}
 .tabs::-webkit-scrollbar{display:none}
 .tab{flex:0 0 auto;padding:9px 13px;border:0;background:#f1f1f3;color:#1d1d1f;border-radius:999px;font-size:14px}
@@ -2869,8 +2874,22 @@ function coletarOferta(){
 
 /* ---------------- campanhas ---------------- */
 function vCampanhas(){
-  if(!S.campanhas.length)return '<div class="card"><h2>Campanhas</h2><p class="vazio">Nenhuma campanha ainda. Em Ofertas, toque em “Campanha” para o robô de criação montar as peças.</p></div>';
-  return S.campanhas.map(function(c){
+  var vivas=S.campanhas.filter(function(c){return c.status!=="descartada";});
+  if(!vivas.length)return '<div class="card"><h2>Campanhas</h2><p class="vazio">Nenhuma campanha ainda. Em Ofertas, toque em “Campanha” para o robô de criação montar as peças.</p></div>';
+  var grupos=[
+    ["Esperando sua aprovação", vivas.filter(function(c){return c.status==="rascunho";})],
+    ["Falta você postar", vivas.filter(function(c){return c.status!=="rascunho"&&pendentesManuais(c).length;})],
+    ["Prontas", vivas.filter(function(c){return c.status!=="rascunho"&&!pendentesManuais(c).length;})]
+  ];
+  return grupos.filter(function(g){return g[1].length;}).map(function(g){
+    return '<div class="secao">'+h(g[0])+' <span>'+g[1].length+'</span></div>'+g[1].map(cartaoCampanha).join("");
+  }).join("");
+}
+function pendentesManuais(c){
+  var res=c.resultados||{};
+  return c.canais.filter(function(x){return MANUAIS[x]&&!(res[x]&&res[x].status==="publicado");});
+}
+function cartaoCampanha(c){
     var of=S.ofertas.filter(function(x){return x.id===c.oferta_id;})[0]||{};
     var st={rascunho:"al",aprovada:"ok",publicada:"ok",descartada:"no"}[c.status]||"";
     var res=c.resultados||{};
@@ -2950,7 +2969,6 @@ function vCampanhas(){
     }
     o+='</details></div>';
     return o;
-  }).join("");
 }
 function ligarCampanhas(){
   var cps=document.querySelectorAll("[data-cp]");
