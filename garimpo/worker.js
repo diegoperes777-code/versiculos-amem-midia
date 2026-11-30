@@ -81,11 +81,11 @@ export default {
       /* vitrine por categoria (link da bio): /c/artigos-cristaos */
       if (p.startsWith("/c/")) {
         if (ctx && ctx.waitUntil) ctx.waitUntil(processarFila(env).catch(() => {}));
-        return html(await renderVitrine(env, decodeURIComponent(p.slice(3))));
+        return html(await renderVitrine(env, decodeURIComponent(p.slice(3)), url.searchParams.get("ordem") || ""));
       }
 
       if (ctx && ctx.waitUntil) ctx.waitUntil(processarFila(env).catch(() => {}));
-      return html(await renderVitrine(env, ""));
+      return html(await renderVitrine(env, "", url.searchParams.get("ordem") || ""));
     } catch (e) {
       return new Response("Erro: " + (e && e.message ? e.message : e), { status: 500 });
     }
@@ -1712,8 +1712,12 @@ async function handleApi(p, url, request, env, ctx) {
       consultado_em: d.consultado_em ? localParaEpoch(d.consultado_em) : (o.consultado_em || agora()),
       validade: d.validade ? localParaEpoch(d.validade) : 0,
       status: d.status || o.status || "ativa",
+      cupom: (d.cupom || "").trim().toUpperCase(),
+      destaque: !!d.destaque,
       foto_file_id: o.foto_file_id || "",
     });
+    /* só um achado do dia por vez */
+    if (o.destaque) for (const x of e.ofertas) if (x !== o) x.destaque = false;
     registrar(e, "oferta", `${o.nome} salva.`);
     await gravar(env, e);
     return jsonOk({ ok: true, id: o.id, pendencias: ofertaPendencias(o, e), aviso: a.ok ? "" : a.aviso });
@@ -1937,85 +1941,155 @@ function linkSeguro(u) {
   return /^https:\/\//i.test(s) || /^http:\/\//i.test(s) ? s : "";
 }
 
-async function renderVitrine(env, catSlug) {
+async function renderVitrine(env, catSlug, ordem) {
   const e = await ler(env);
   const cats = e.categorias.filter((c) => c.ativa);
   const atual = cats.find((c) => c.slug === catSlug);
-  const visiveis = e.ofertas.filter((o) => {
-    if (o.status !== "ativa") return false;                 // vencidas saem da vitrine
+  const origem = e.config.origem || "https://garimpo.diegoperes777.workers.dev";
+
+  let visiveis = e.ofertas.filter((o) => {
+    if (o.status !== "ativa") return false;
     if (o.validade && o.validade < agora() - 86400000) return false;
     if (!o.link) return false;
     if (catSlug && o.categoria !== catSlug) return false;
     return true;
   });
 
+  if (ordem === "desconto") {
+    visiveis.sort((a, b) => descontoPct(b) - descontoPct(a) || b.criado_em - a.criado_em);
+  } else if (ordem === "preco") {
+    visiveis.sort((a, b) => (precoNumero(a.preco) || 1e9) - (precoNumero(b.preco) || 1e9));
+  } else {
+    visiveis.sort((a, b) => (b.destaque ? 1 : 0) - (a.destaque ? 1 : 0) || b.criado_em - a.criado_em);
+  }
+
+  const destaque = !catSlug && !ordem ? visiveis.find((o) => o.destaque) : null;
+  const lista = destaque ? visiveis.filter((o) => o !== destaque) : visiveis;
+
   const chips = [
     `<a class="chip ${catSlug ? "" : "on"}" href="/">Todas</a>`,
     ...cats.map((c) => `<a class="chip ${catSlug === c.slug ? "on" : ""}" href="/c/${esc(c.slug)}">${esc(c.nome)}</a>`),
   ].join("");
 
-  const cards = visiveis.map((o) => {
+  const base = catSlug ? "/c/" + encodeURIComponent(catSlug) : "/";
+  const ordens = [["", "Mais recentes"], ["desconto", "Maior desconto"], ["preco", "Menor preço"]]
+    .map(([v, r]) => `<a class="ord ${ordem === v || (!ordem && !v) ? "on" : ""}" href="${base}${v ? "?ordem=" + v : ""}">${r}</a>`)
+    .join("");
+
+  function expira(o) {
+    if (!o.validade) return "";
+    const faltam = o.validade - agora();
+    if (faltam <= 0) return `<span class="tag vence">último dia</span>`;
+    const horas = Math.round(faltam / 3600000);
+    if (horas <= 48) return `<span class="tag vence">acaba em ${horas}h</span>`;
+    return "";
+  }
+
+  function cartao(o, grande) {
     const img = linkSeguro(o.imagem);
-    const det = detalhesTexto(o, 3).join(" · ");
-    const desc = temDescontoVerificavel(o)
+    const det = detalhesTexto(o, grande ? 4 : 2).join(" · ");
+    const temDesc = temDescontoVerificavel(o);
+    const preco = temDesc
       ? `<p class="preco"><s>${esc(precoBonito(o.preco_ref))}</s> <b>${esc(precoBonito(o.preco))}</b> <span class="off">−${descontoPct(o)}%</span></p>`
       : `<p class="preco"><b>${esc(precoBonito(o.preco))}</b></p>`;
-    return `<article class="card" data-busca="${esc((o.nome + " " + (o.beneficio || "") + " " + det).toLowerCase())}">
-      ${img ? `<img src="${esc(img)}" alt="${esc(o.nome)}" loading="lazy">` : `<div class="semfoto">sem foto</div>`}
-      <div class="corpo">
-        <h2>${esc(o.nome)}</h2>
-        ${o.beneficio ? `<p class="ben">${esc(o.beneficio)}</p>` : ""}
-        ${det ? `<p class="det">${esc(det)}</p>` : ""}
-        ${desc}
-        <p class="loja">${esc(LOJAS[o.loja] ? LOJAS[o.loja].nome : "Loja")} · conferido em ${esc(carimbo(o.consultado_em))}</p>
+    return `<article class="card ${grande ? "grande" : ""}" data-busca="${esc((o.nome + " " + (o.beneficio || "") + " " + det).toLowerCase())}">
+      ${grande ? `<div class="faixa">⭐ Achado do dia</div>` : ""}
+      <div class="topo">
+        ${img ? `<img src="${esc(img)}" alt="${esc(o.nome)}" loading="lazy">` : `<div class="semfoto">sem foto</div>`}
+        <div class="corpo">
+          <h2>${esc(o.nome)}</h2>
+          ${o.beneficio ? `<p class="porque"><b>Por que eu indico:</b> ${esc(o.beneficio)}</p>` : ""}
+          ${det ? `<p class="det">${esc(det)}</p>` : ""}
+          ${preco}
+          <p class="loja">${esc(LOJAS[o.loja] ? LOJAS[o.loja].nome : "Loja")} · conferido em ${esc(carimbo(o.consultado_em))} ${expira(o)}</p>
+        </div>
+      </div>
+      ${o.cupom ? `<button class="cupom" data-cupom="${esc(o.cupom)}">Cupom ${esc(o.cupom)} · tocar para copiar</button>` : ""}
+      <div class="acoes">
         <a class="btn" href="/ir/${esc(o.id)}?c=vitrine" rel="nofollow sponsored" target="_blank">Ver na loja</a>
+        <button class="compartilhar" data-nome="${esc(o.nome)}" data-url="${esc(origem)}/ir/${esc(o.id)}?c=indicacao">Compartilhar</button>
       </div>
     </article>`;
-  }).join("");
+  }
+
+  const capa = linkSeguro((destaque && destaque.imagem) || (visiveis[0] && visiveis[0].imagem) || "");
+  const titulo = "Garimpo · Achadinhos" + (atual ? " · " + atual.nome : "");
+  const descricao = visiveis.length
+    ? `${visiveis.length} achadinho${visiveis.length > 1 ? "s" : ""} garimpado${visiveis.length > 1 ? "s" : ""} por mim${atual ? " em " + atual.nome : ""} — preço conferido e link direto para a loja.`
+    : "Achadinhos garimpados por mim, com preço conferido e link direto para a loja.";
 
   return `<!DOCTYPE html>
 <html lang="pt-BR"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Garimpo · Achadinhos${atual ? " · " + esc(atual.nome) : ""}</title>
-<meta name="description" content="Achadinhos garimpados por mim na Shopee, Mercado Livre e TikTok Shop.">
+<title>${esc(titulo)}</title>
+<meta name="description" content="${esc(descricao)}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Garimpo">
+<meta property="og:title" content="${esc(titulo)}">
+<meta property="og:description" content="${esc(descricao)}">
+${capa ? `<meta property="og:image" content="${esc(capa)}">` : ""}
+<meta name="twitter:card" content="${capa ? "summary_large_image" : "summary"}">
+<link rel="icon" href="/icone-192.png" sizes="192x192">
+<link rel="apple-touch-icon" href="/icone-192.png">
+<meta name="theme-color" content="#ee4d2d">
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#f6f6f6;color:#1d1d1f;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-header{background:#fff;padding:18px 16px 10px;position:sticky;top:0;z-index:5;box-shadow:0 1px 0 #eee}
-h1{margin:0;font-size:22px;letter-spacing:-.3px}
+header{background:#fff;padding:20px 16px 10px;position:sticky;top:0;z-index:5;box-shadow:0 1px 0 #eee}
+.perfil{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+.perfil img{width:56px;height:56px;border-radius:16px}
+h1{margin:0;font-size:21px;letter-spacing:-.3px}
 h1 span{color:#ee4d2d}
-.sub{margin:4px 0 12px;color:#6b6b70;font-size:13px}
+.bio{margin:2px 0 0;color:#6b6b70;font-size:13px}
 input[type=search]{width:100%;padding:12px 14px;border:1px solid #e3e3e5;border-radius:12px;font-size:16px;background:#fafafa}
-.chips{display:flex;gap:8px;overflow-x:auto;padding:12px 0 2px;scrollbar-width:none}
-.chips::-webkit-scrollbar{display:none}
-.chip{flex:0 0 auto;padding:8px 14px;border-radius:999px;background:#f1f1f3;color:#1d1d1f;text-decoration:none;font-size:14px;white-space:nowrap}
+.chips,.ordena{display:flex;gap:8px;overflow-x:auto;padding:10px 0 2px;scrollbar-width:none}
+.chips::-webkit-scrollbar,.ordena::-webkit-scrollbar{display:none}
+.chip,.ord{flex:0 0 auto;padding:8px 14px;border-radius:999px;background:#f1f1f3;color:#1d1d1f;text-decoration:none;font-size:14px;white-space:nowrap}
 .chip.on{background:#ee4d2d;color:#fff}
+.ord{font-size:13px;padding:6px 12px;color:#6b6b70}
+.ord.on{background:#1d1d1f;color:#fff}
 main{padding:14px 16px 40px;display:grid;gap:14px}
-.card{background:#fff;border-radius:16px;overflow:hidden;display:flex;gap:12px;padding:12px;align-items:flex-start}
+.card{background:#fff;border-radius:16px;padding:12px;overflow:hidden}
+.card.grande{border:2px solid #ee4d2d;padding-top:0}
+.faixa{background:#ee4d2d;color:#fff;font-size:12px;font-weight:700;padding:7px 12px;margin:0 -12px 12px;text-align:center;letter-spacing:.4px}
+.topo{display:flex;gap:12px;align-items:flex-start}
 .card img,.semfoto{width:108px;height:108px;border-radius:12px;object-fit:cover;flex:0 0 auto;background:#f1f1f3}
+.card.grande img,.card.grande .semfoto{width:132px;height:132px}
 .semfoto{display:flex;align-items:center;justify-content:center;color:#9a9aa0;font-size:12px}
 .corpo{min-width:0;flex:1}
-h2{margin:0 0 4px;font-size:16px;line-height:1.25}
-.ben{margin:0 0 4px;font-size:13px;color:#3a3a3e}
+h2{margin:0 0 5px;font-size:16px;line-height:1.25}
+.porque{margin:0 0 5px;font-size:13px;color:#3a3a3e;line-height:1.4}
+.porque b{color:#1d1d1f}
 .det{margin:0 0 6px;font-size:12px;color:#6b6b70}
 .preco{margin:0 0 4px;font-size:15px}
-.preco b{color:#ee4d2d;font-size:17px}
+.preco b{color:#ee4d2d;font-size:18px}
 .preco s{color:#9a9aa0;font-size:13px;margin-right:4px}
-.off{background:#fff1ee;color:#ee4d2d;border-radius:6px;padding:1px 6px;font-size:12px}
-.loja{margin:0 0 8px;font-size:11px;color:#9a9aa0}
-.btn{display:inline-block;background:#ee4d2d;color:#fff;text-decoration:none;padding:9px 16px;border-radius:10px;font-size:14px;font-weight:600}
+.off{background:#e8f6ec;color:#1b7a3d;border-radius:6px;padding:1px 6px;font-size:12px;font-weight:700}
+.loja{margin:0;font-size:11px;color:#9a9aa0}
+.tag.vence{background:#fff1ee;color:#c3341a;border-radius:5px;padding:1px 6px;font-weight:600}
+.cupom{display:block;width:100%;margin:10px 0 0;padding:10px;border:1px dashed #ee4d2d;background:#fff8f6;color:#c3341a;border-radius:10px;font-size:13px;font-weight:700;font-family:inherit}
+.acoes{display:flex;gap:8px;margin-top:10px}
+.btn{flex:1;display:block;background:#ee4d2d;color:#fff;text-decoration:none;padding:11px 16px;border-radius:10px;font-size:15px;font-weight:600;text-align:center}
+.compartilhar{flex:0 0 auto;background:#f1f1f3;color:#1d1d1f;border:0;border-radius:10px;padding:11px 16px;font-size:14px;font-family:inherit;font-weight:600}
 .vazio{background:#fff;border-radius:16px;padding:26px 18px;text-align:center;color:#6b6b70}
 footer{padding:0 16px 34px;color:#9a9aa0;font-size:11px;line-height:1.5;text-align:center}
 </style></head><body>
 <header>
-  <h1>Garimpo <span>·</span> Achadinhos</h1>
-  <p class="sub">${atual ? esc(atual.nome) + " · " : ""}${visiveis.length} ofertas garimpadas</p>
+  <div class="perfil">
+    <img src="/icone-192.png" alt="Garimpo">
+    <div>
+      <h1>Garimpo <span>·</span> Achadinhos</h1>
+      <p class="bio">${atual ? esc(atual.nome) + " · " : ""}${visiveis.length} ofertas conferidas uma a uma</p>
+    </div>
+  </div>
   <input type="search" id="q" placeholder="Procure pelo nome do produto" autocomplete="off">
   <div class="chips">${chips}</div>
+  <div class="ordena">${ordens}</div>
 </header>
 <main id="lista">
-  ${cards || `<div class="vazio">Nenhuma oferta aqui agora. Volte mais tarde!</div>`}
+  ${destaque ? cartao(destaque, true) : ""}
+  ${lista.map((o) => cartao(o, false)).join("") || (destaque ? "" : `<div class="vazio">Nenhuma oferta aqui agora. Volte mais tarde!</div>`)}
 </main>
 <footer>
   Links de afiliada: eu recebo uma comissão pelas compras feitas por aqui, sem custo a mais para você.<br>
@@ -2024,8 +2098,7 @@ footer{padding:0 16px 34px;color:#9a9aa0;font-size:11px;line-height:1.5;text-ali
 <script>
 var q=document.getElementById("q"),lista=document.getElementById("lista");
 q.addEventListener("input",function(){
-  var t=q.value.toLowerCase().trim(), n=0;
-  var cards=lista.querySelectorAll(".card");
+  var t=q.value.toLowerCase().trim(),n=0,cards=lista.querySelectorAll(".card");
   for(var i=0;i<cards.length;i++){
     var ok=!t||cards[i].getAttribute("data-busca").indexOf(t)>=0;
     cards[i].style.display=ok?"":"none";
@@ -2034,6 +2107,30 @@ q.addEventListener("input",function(){
   var v=document.getElementById("nada");
   if(!n&&!v){var d=document.createElement("div");d.id="nada";d.className="vazio";d.textContent="Nada encontrado com esse nome.";lista.appendChild(d);}
   if(n&&v)v.remove();
+});
+lista.addEventListener("click",function(ev){
+  var c=ev.target.closest("[data-cupom]");
+  if(c){
+    var cod=c.getAttribute("data-cupom");
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(cod).then(function(){
+        var antes=c.textContent;c.textContent="Cupom "+cod+" copiado!";
+        setTimeout(function(){c.textContent=antes;},2000);
+      }).catch(function(){});
+    }
+    return;
+  }
+  var s=ev.target.closest("[data-url]");
+  if(s){
+    var dados={title:s.getAttribute("data-nome"),text:s.getAttribute("data-nome"),url:s.getAttribute("data-url")};
+    if(navigator.share){navigator.share(dados).catch(function(){});}
+    else if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(dados.url).then(function(){
+        var antes=s.textContent;s.textContent="Copiado!";
+        setTimeout(function(){s.textContent=antes;},2000);
+      }).catch(function(){});
+    }
+  }
 });
 </script>
 </body></html>`;
@@ -2275,6 +2372,8 @@ function formOferta(){
   o+='<div class="dupla"><div><label>Preço de referência (só se der para verificar)</label><input id="f_ref" value="'+h(x.preco_ref||"")+'" placeholder="59,90"></div>'+
      '<div><label>Onde você viu esse preço</label><input id="f_reffonte" value="'+h(x.preco_ref_fonte||"")+'" placeholder="página do produto, 29/11"></div></div>';
   o+='<div class="aviso">Sem preço de referência e sem a fonte, nenhuma peça anuncia desconto — só o preço conferido.</div>';
+  o+='<div class="dupla"><div><label>Cupom (se houver)</label><input id="f_cupom" value="'+h(x.cupom||"")+'" placeholder="GARIMPO10"></div>'+
+     '<div><label>&nbsp;</label><div class="chk"><input type="checkbox" id="f_dest"'+(x.destaque?" checked":"")+'><span>Achado do dia</span></div></div></div>';
   o+='<label>Foto (endereço da imagem)</label><input id="f_img" value="'+h(x.imagem||"")+'" placeholder="https://...jpg">';
   o+='<div class="sub">Mais fácil: salve a foto do produto na galeria, salve a oferta aqui e mande a foto para o @OGarimpoBrBot no Telegram. Ela entra sozinha nesta oferta.</div>';
   o+='<label>Problema do dia a dia que ele resolve</label><input id="f_prob" value="'+h(x.problema||"")+'" placeholder="A pia vive cheia de esponja e detergente espalhados">';
@@ -2460,6 +2559,8 @@ function coletarOferta(){
     preco:el("f_preco").value.trim(), categoria:el("f_cat").value,
     preco_ref:el("f_ref").value.trim(), preco_ref_fonte:el("f_reffonte").value.trim(),
     imagem:el("f_img").value.trim(), problema:el("f_prob").value.trim(),
+    cupom:el("f_cupom")?el("f_cupom").value.trim():"",
+    destaque:el("f_dest")?el("f_dest").checked:false,
     beneficio:el("f_ben").value.trim(), detalhes:det,
     consultado_em:el("f_quando").value, validade:el("f_val").value,
     status:editando?editando.status:"ativa"
