@@ -1,0 +1,12 @@
+{
+  "name": "garimpo",
+  "main": "worker.js",
+  "compatibility_date": "2026-11-01",
+  "kv_namespaces": [
+    { "binding": "DB", "id": "cf457fa6133d40e29a871de4fe62984c" }
+  ],
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+  "observability": { "enabled": true }
+}

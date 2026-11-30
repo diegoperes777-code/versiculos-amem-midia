@@ -1,0 +1,2159 @@
+/* =======================================================================
+   GARIMPO · COMISSÃO FÁCIL IA  —  v2
+   Vitrine + bot do Telegram + central de vendas de afiliada
+
+   COLE ESTE ARQUIVO INTEIRO NO WORKER "garimpo" E CLIQUE EM DEPLOY.
+
+   Continua funcionando igual ao de antes:
+     /add Nome | Preço | Link | Imagem      /listar      /remover
+     a vitrine em garimpo.diegoperes777.workers.dev
+     o webhook do bot em /tg  e  /setup
+
+   O que entra de novo:
+     /app  → painel no celular (Precisa de mim, Ofertas, Campanhas,
+             Calendário, Vitrine, Comissões, Conexões)
+     fila de publicação que roda sozinha (cron), cliques por canal,
+     importação de CSV de comissões, aprovação por botão no Telegram.
+
+   AJUSTES NO PAINEL DA CLOUDFLARE (Settings do Worker):
+     1) Bindings > KV namespace
+          Variable name: DB   |   Namespace: garimpo-dados     (já está feito)
+     2) Variables and Secrets > Add, duas vezes, tipo Secret:
+          BOT_TOKEN   = o token do @OGarimpoBrBot
+          PAINEL_KEY  = uma senha sua, é ela que abre o /app
+          (ficam guardados na Cloudflare, nunca dentro deste arquivo)
+     3) Triggers > Cron Triggers > Add  ->  *\/5 * * * *
+          (sem isso tudo funciona, mas só publica quando você abre o app)
+   ======================================================================= */
+
+const ADMIN_ID_FIXO  = "8973832940";        // seu ID numérico no Telegram
+const CANAL          = "@ogarimpobr";       // canal público do Garimpo
+
+/* Guiratinga-MT: UTC-4 o ano inteiro (o Brasil não tem mais horário de verão) */
+const FUSO_HORAS = -4;
+const FUSO_NOME  = "Guiratinga-MT";
+
+/* O token do bot e a senha do painel NÃO ficam escritos aqui.
+   Eles vivem em Settings > Variables and Secrets, no painel da Cloudflare,
+   para que este arquivo possa ser copiado e lido sem expor sua conta. */
+const seg = (env) => ({
+  token: (env && env.BOT_TOKEN) || "",
+  admin: String((env && env.ADMIN_ID) || ADMIN_ID_FIXO),
+  chave: (env && env.PAINEL_KEY) || "",
+});
+const FALTA_TOKEN = "Falta a variável BOT_TOKEN no Worker: painel da Cloudflare > Settings > Variables and Secrets > Add > tipo Secret, nome BOT_TOKEN, valor o token do @OGarimpoBrBot.";
+const FALTA_CHAVE = "Falta a variável PAINEL_KEY no Worker: painel da Cloudflare > Settings > Variables and Secrets > Add > tipo Secret, nome PAINEL_KEY, valor uma senha sua. É ela que abre o /app.";
+
+/* ======================= ROTEADOR ======================= */
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const p = url.pathname;
+
+    try {
+      if (p === "/tg" && request.method === "POST") {
+        return await handleTelegram(request, env, ctx);
+      }
+      if (p === "/setup") return await handleSetup(url, env);
+
+      /* painel */
+      if (p === "/app" || p === "/app/") {
+        return html(renderPainel());
+      }
+      if (p.startsWith("/api/")) {
+        /* a fila aproveita qualquer visita para andar, mesmo sem cron */
+        if (ctx && ctx.waitUntil) ctx.waitUntil(processarFila(env).catch(() => {}));
+        return await handleApi(p, url, request, env, ctx);
+      }
+
+      /* clique rastreado: /ir/<idOferta>?c=<canal> */
+      if (p.startsWith("/ir/")) return await handleClique(p, url, env, ctx);
+
+      /* vitrine por categoria (link da bio): /c/artigos-cristaos */
+      if (p.startsWith("/c/")) {
+        if (ctx && ctx.waitUntil) ctx.waitUntil(processarFila(env).catch(() => {}));
+        return html(await renderVitrine(env, decodeURIComponent(p.slice(3))));
+      }
+
+      if (ctx && ctx.waitUntil) ctx.waitUntil(processarFila(env).catch(() => {}));
+      return html(await renderVitrine(env, ""));
+    } catch (e) {
+      return new Response("Erro: " + (e && e.message ? e.message : e), { status: 500 });
+    }
+  },
+
+  /* roda com o app fechado, se o Cron Trigger estiver ligado */
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil((async () => {
+      await processarFila(env);
+      await rotinaSupervisor(env);
+    })().catch(() => {}));
+  },
+};
+
+const html = (corpo, status = 200) =>
+  new Response(corpo, { status, headers: { "content-type": "text/html; charset=utf-8" } });
+
+const jsonOk = (dados) =>
+  Response.json(dados, { headers: { "cache-control": "no-store" } });
+
+/* ======================= TEMPO (fuso de Guiratinga) ======================= */
+
+function agora() { return Date.now(); }
+function paraLocal(ms) { return new Date(ms + FUSO_HORAS * 3600000); }
+function dataLocalISO(ms = agora()) { return paraLocal(ms).toISOString().slice(0, 10); }
+function horaLocal(ms = agora()) { return paraLocal(ms).toISOString().slice(11, 16); }
+function carimbo(ms = agora()) {
+  const d = paraLocal(ms).toISOString();
+  return d.slice(8, 10) + "/" + d.slice(5, 7) + " " + d.slice(11, 16);
+}
+/* "2026-11-30T12:00" digitado no painel (hora de Guiratinga) -> epoch real */
+function localParaEpoch(texto) {
+  if (!texto) return 0;
+  const m = String(texto).match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);
+  if (!m) return 0;
+  return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) - FUSO_HORAS * 3600000;
+}
+function epochParaLocalInput(ms) {
+  return paraLocal(ms).toISOString().slice(0, 16);
+}
+
+/* ======================= ARMAZENAMENTO (KV) ======================= */
+
+const CHAVE_ESTADO = "estado_v2";
+
+function estadoVazio() {
+  return {
+    v: 2,
+    config: {
+      modo: "aprovar",              // "aprovar" | "auto"
+      pausa_total: false,
+      resumo_diario: { ativo: true, hora: "20:00" },
+      midia_paga: { ativa: false, aprovado_em: 0, canal: "", publico: "", criativo: "", orcamento: 0, encerra: "" },
+      canais: {
+        telegram:  { ativo: true,  limite_dia: 3, autopiloto: false, categorias: [], horarios: ["12:00"] },
+        vitrine:   { ativo: true,  limite_dia: 20, autopiloto: true,  categorias: [], horarios: [] },
+        /* nestes três o robô não posta sozinho: ele deixa a peça pronta,
+           por isso vêm ligados — nada sai sem você concluir no app da rede */
+        instagram: { ativo: true, limite_dia: 2, autopiloto: false, categorias: [], horarios: ["12:00"] },
+        tiktok:    { ativo: true, limite_dia: 2, autopiloto: false, categorias: [], horarios: ["19:00"] },
+        whatsapp:  { ativo: true, limite_dia: 1, autopiloto: false, categorias: [], horarios: ["12:00"] },
+      },
+    },
+    categorias: [
+      { slug: "artigos-cristaos", nome: "Artigos cristãos", ativa: true },
+      { slug: "casa-cozinha",     nome: "Casa e cozinha",   ativa: true },
+      { slug: "moda-acessorios",  nome: "Moda e acessórios", ativa: true },
+      { slug: "papelaria-educacao", nome: "Papelaria e educação", ativa: true },
+    ],
+    ofertas: [],
+    campanhas: [],
+    fila: [],
+    pedidos: [],       // vindos do CSV oficial
+    cliques: {},       // "idOferta|canal" -> número
+    assinantes: { whatsapp: [], telegram: [] },
+    log: [],
+    conexoes: {},      // marcadas como conectadas só depois de validar
+    criado_em: agora(),
+  };
+}
+
+async function ler(env) {
+  if (!env.DB) return { ...estadoVazio(), _sem_kv: true };
+  let e;
+  try {
+    const raw = await env.DB.get(CHAVE_ESTADO);
+    e = raw ? JSON.parse(raw) : null;
+  } catch { e = null; }
+  if (!e) {
+    e = estadoVazio();
+    /* traz os produtos que já estão na vitrine antiga */
+    try {
+      const antigos = JSON.parse((await env.DB.get("produtos")) || "[]");
+      for (const p of antigos) {
+        e.ofertas.push(migrarProdutoAntigo(p));
+      }
+    } catch {}
+    await gravar(env, e);
+  }
+  /* completa campos novos sem perder o que já existe */
+  const base = estadoVazio();
+  e.config = { ...base.config, ...(e.config || {}) };
+  e.config.canais = { ...base.config.canais, ...(e.config.canais || {}) };
+  e.config.resumo_diario = { ...base.config.resumo_diario, ...(e.config.resumo_diario || {}) };
+  e.config.midia_paga = { ...base.config.midia_paga, ...(e.config.midia_paga || {}) };
+  for (const k of ["ofertas", "campanhas", "fila", "pedidos", "log", "categorias"]) {
+    if (!Array.isArray(e[k])) e[k] = base[k];
+  }
+  try { e.cliques = JSON.parse((await env.DB.get("cliques")) || "{}"); } catch { e.cliques = {}; }
+  e.conexoes = e.conexoes || {};
+  e.assinantes = { whatsapp: [], telegram: [], ...(e.assinantes || {}) };
+  return e;
+}
+
+async function gravar(env, e) {
+  if (!env.DB) return false;
+  /* o plano grátis dá 10 ms de CPU por execução: estado enxuto = app rápido */
+  if (e.log.length > 150) e.log = e.log.slice(-150);
+  if (e.pedidos.length > 1500) e.pedidos = e.pedidos.slice(-1500);
+  if (e.campanhas.length > 120) e.campanhas = e.campanhas.slice(0, 120);
+  try {
+    const paraSalvar = { ...e };
+    delete paraSalvar.cliques;   // os cliques moram na chave "cliques", para não serem sobrescritos
+    delete paraSalvar._sem_kv;
+    await env.DB.put(CHAVE_ESTADO, JSON.stringify(paraSalvar));
+    /* de propósito só uma gravação por vez: o plano grátis da Cloudflare
+       permite 1.000 gravações de KV por dia e isso aqui gasta uma */
+    return true;
+  } catch { return false; }
+}
+
+function migrarProdutoAntigo(p) {
+  return {
+    id: p.id || novoId(),
+    nome: p.nome || "Sem nome",
+    preco: p.preco || "",
+    preco_ref: "", preco_ref_fonte: "",
+    link: p.link || "",
+    imagem: p.imagem || "",
+    loja: adivinharLoja(p.link || ""),
+    categoria: "",
+    beneficio: "", problema: "", detalhes: {},
+    fonte: "cadastro manual (/add)",
+    consultado_em: p.criado_em || agora(),
+    validade: 0,
+    status: "ativa",
+    criado_em: p.criado_em || agora(),
+  };
+}
+function paraFormatoAntigo(o) {
+  return { id: o.id, nome: o.nome, preco: o.preco, link: o.link, imagem: o.imagem, criado_em: o.criado_em };
+}
+
+function novoId() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+}
+
+function registrar(e, tipo, texto, extra) {
+  e.log.push({ em: agora(), tipo, texto, ...(extra || {}) });
+}
+
+/* ======================= TELEGRAM (API) ======================= */
+
+async function tg(env, metodo, corpo) {
+  const { token } = seg(env);
+  if (!token) return { ok: false, description: FALTA_TOKEN };
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${token}/${metodo}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(corpo),
+    });
+    return await r.json();
+  } catch (e) {
+    return { ok: false, description: String(e && e.message ? e.message : e) };
+  }
+}
+
+async function handleSetup(url, env) {
+  const { chave, token } = seg(env);
+  if (!token) return new Response(FALTA_TOKEN, { status: 500 });
+  if (!chave) return new Response(FALTA_CHAVE, { status: 500 });
+  if (url.searchParams.get("key") !== chave) {
+    return new Response("Chave inválida.", { status: 403 });
+  }
+  const r = await tg(env, "setWebhook", { url: url.origin + "/tg", allowed_updates: ["message", "callback_query"] });
+  const info = await tg(env, "getWebhookInfo", {});
+  return jsonOk({ setWebhook: r, webhook: info });
+}
+
+/* =======================================================================
+   ROBÔ 1 — OFERTAS
+   Aceita links colados, registra fonte e horário da consulta e só
+   anuncia desconto quando existe preço de referência verificável.
+   ======================================================================= */
+
+const LOJAS = {
+  shopee: {
+    nome: "Shopee",
+    hosts: ["shopee.com.br", "s.shopee.com.br", "shp.ee", "br.shp.ee"],
+    param_campanha: "sub_id1",
+    api: "exige aprovação no programa de afiliados",
+  },
+  mercadolivre: {
+    nome: "Mercado Livre",
+    hosts: ["mercadolivre.com.br", "www.mercadolivre.com.br", "mercadolivre.com", "produto.mercadolivre.com.br", "mercadolibre.com"],
+    param_campanha: "",
+    api: "exige aprovação no programa de afiliados",
+  },
+  tiktokshop: {
+    nome: "TikTok Shop",
+    hosts: ["vt.tiktok.com", "vm.tiktok.com", "tiktok.com", "www.tiktok.com", "shop.tiktok.com"],
+    param_campanha: "",
+    api: "exige conta de criador habilitada",
+  },
+  outra: { nome: "Outra loja", hosts: [], param_campanha: "", api: "" },
+};
+
+function adivinharLoja(link) {
+  let h = "";
+  try { h = new URL(link).hostname.toLowerCase(); } catch { return "outra"; }
+  for (const [slug, l] of Object.entries(LOJAS)) {
+    if (slug === "outra") continue;
+    if (l.hosts.some((x) => h === x || h.endsWith("." + x))) return slug;
+  }
+  return "outra";
+}
+
+/* ROBÔ 2 — LINKS: confere o destino e preserva a atribuição da comissão */
+function analisarLink(link, lojaEscolhida) {
+  const r = { ok: false, loja: "outra", host: "", aviso: "", link: String(link || "").trim() };
+  if (!r.link) { r.aviso = "Sem link de afiliada."; return r; }
+  let u;
+  try { u = new URL(r.link); } catch { r.aviso = "O endereço não é um link válido."; return r; }
+  if (u.protocol !== "https:" && u.protocol !== "http:") {
+    r.aviso = "O link precisa começar com https.";
+    return r;
+  }
+  r.host = u.hostname;
+  r.loja = adivinharLoja(r.link);
+  if (lojaEscolhida && lojaEscolhida !== "outra" && r.loja !== lojaEscolhida) {
+    r.aviso = `O link aponta para ${r.host}, que não é da loja escolhida (${LOJAS[lojaEscolhida].nome}). Confira antes de divulgar.`;
+    return r;
+  }
+  r.ok = true;
+  /* nada de reescrever o link: os parâmetros de atribuição ficam como vieram */
+  return r;
+}
+
+/* acrescenta identificador de campanha só se você ligar isso para a loja */
+function linkComCampanha(oferta, canal, config) {
+  const bruto = oferta.link;
+  const regra = (config.campanha_por_loja || {})[oferta.loja];
+  if (!regra || !regra.ativo || !regra.param) return bruto;
+  try {
+    const u = new URL(bruto);
+    if (u.searchParams.has(regra.param)) return bruto;  // já vem marcado: não mexe
+    u.searchParams.set(regra.param, "garimpo-" + canal);
+    return u.toString();
+  } catch { return bruto; }
+}
+
+/* o link que vai nas publicações passa pelo nosso contador de cliques */
+function linkPublicavel(origem, oferta, canal) {
+  return `${origem}/ir/${oferta.id}?c=${encodeURIComponent(canal)}`;
+}
+
+function temDescontoVerificavel(o) {
+  const a = precoNumero(o.preco_ref), b = precoNumero(o.preco);
+  return !!(o.preco_ref && o.preco_ref_fonte && a && b && a > b);
+}
+function precoNumero(txt) {
+  if (!txt) return 0;
+  const n = String(txt).replace(/[^\d,.-]/g, "").replace(/\.(?=\d{3}\b)/g, "").replace(",", ".");
+  const v = parseFloat(n);
+  return isFinite(v) ? v : 0;
+}
+function precoBonito(txt) {
+  const v = precoNumero(txt);
+  if (!v) return String(txt || "").trim();
+  return "R$ " + v.toFixed(2).replace(".", ",");
+}
+function descontoPct(o) {
+  if (!temDescontoVerificavel(o)) return 0;
+  const a = precoNumero(o.preco_ref), b = precoNumero(o.preco);
+  return Math.round((1 - b / a) * 100);
+}
+
+function ofertaPendencias(o, e) {
+  const f = [];
+  if (!o.nome || o.nome.length < 3) f.push("nome da oferta");
+  if (!o.link) f.push("link de afiliada");
+  else if (!o.link_confirmado) f.push("confirmar que o link saiu do painel oficial");
+  if (!o.preco) f.push("preço conferido");
+  if (!o.imagem) f.push("foto");
+  if (!o.categoria) f.push("categoria");
+  if (!o.beneficio) f.push("benefício principal");
+  if (o.validade && o.validade < agora()) f.push("validade vencida: conferir preço");
+  const a = analisarLink(o.link, o.loja);
+  if (o.link && !a.ok) f.push(a.aviso);
+  return f;
+}
+
+/* campos que ajudam a pessoa a escolher, por categoria */
+const CAMPOS_CATEGORIA = {
+  "artigos-cristaos": [
+    { k: "tipo", r: "Tipo (Bíblia, camiseta, chaveiro, devocional, marcador)" },
+    { k: "traducao", r: "Tradução (só se estiver no anúncio)" },
+    { k: "letra", r: "Tamanho da letra" },
+    { k: "recursos", r: "Recursos de estudo descritos no anúncio" },
+    { k: "estampa", r: "Estampa / versículo" },
+    { k: "tecido", r: "Tecido" },
+    { k: "medidas", r: "Tabela de medidas" },
+    { k: "material", r: "Material" },
+    { k: "tamanho", r: "Tamanho / dimensões" },
+  ],
+  "casa-cozinha": [
+    { k: "material", r: "Material" },
+    { k: "medidas", r: "Medidas" },
+    { k: "capacidade", r: "Capacidade" },
+    { k: "lava_loucas", r: "Pode ir à lava-louças?" },
+  ],
+  "moda-acessorios": [
+    { k: "tecido", r: "Tecido" },
+    { k: "medidas", r: "Tabela de medidas" },
+    { k: "cores", r: "Cores disponíveis" },
+  ],
+  "papelaria-educacao": [
+    { k: "paginas", r: "Páginas / folhas" },
+    { k: "faixa_idade", r: "Faixa de idade indicada" },
+    { k: "material", r: "Material / acabamento" },
+  ],
+};
+
+/* =======================================================================
+   ROBÔ 3 — CRIAÇÃO
+   Uma peça para cada canal, em português natural, sempre identificando
+   que é divulgação de afiliada e usando só o que está confirmado.
+   ======================================================================= */
+
+const AVISO_AFILIADA = "Divulgação de afiliada: eu recebo uma comissão pelas compras feitas por este link, sem custo a mais para você.";
+
+function detalhesTexto(o, limite = 3) {
+  const defs = CAMPOS_CATEGORIA[o.categoria] || [];
+  const linhas = [];
+  for (const d of defs) {
+    const v = (o.detalhes || {})[d.k];
+    if (v) linhas.push(`${rotuloCurto(d.k)}: ${v}`);
+    if (linhas.length >= limite) break;
+  }
+  return linhas;
+}
+function rotuloCurto(k) {
+  const m = {
+    tipo: "Tipo", traducao: "Tradução", letra: "Letra", recursos: "Estudo",
+    estampa: "Estampa", tecido: "Tecido", medidas: "Medidas", material: "Material",
+    tamanho: "Tamanho", capacidade: "Capacidade", lava_loucas: "Lava-louças",
+    cores: "Cores", paginas: "Páginas", faixa_idade: "Idade",
+  };
+  return m[k] || k;
+}
+
+function pecaTelegram(o, origem, config) {
+  const l = [];
+  l.push("🛒 " + o.nome);
+  if (o.beneficio) l.push(o.beneficio);
+  const det = detalhesTexto(o, 3);
+  if (det.length) l.push(det.join(" · "));
+  if (temDescontoVerificavel(o)) {
+    l.push(`De ${precoBonito(o.preco_ref)} por *${precoBonito(o.preco)}* (−${descontoPct(o)}%)`);
+    l.push(`_Preço de referência: ${o.preco_ref_fonte}_`);
+  } else {
+    l.push(`Preço conferido: *${precoBonito(o.preco)}*`);
+  }
+  l.push(`Loja: ${LOJAS[o.loja] ? LOJAS[o.loja].nome : "loja"} · conferido em ${carimbo(o.consultado_em)}`);
+  l.push("");
+  l.push(AVISO_AFILIADA);
+  return l.join("\n");
+}
+
+function pecaWhatsapp(o) {
+  const l = [`*${o.nome}*`];
+  if (o.beneficio) l.push(o.beneficio);
+  const det = detalhesTexto(o, 2);
+  if (det.length) l.push(det.join(" · "));
+  l.push(temDescontoVerificavel(o)
+    ? `De ${precoBonito(o.preco_ref)} por *${precoBonito(o.preco)}*`
+    : `Preço conferido: *${precoBonito(o.preco)}*`);
+  l.push("");
+  l.push(AVISO_AFILIADA);
+  l.push("Para parar de receber, responda SAIR.");
+  return l.join("\n");
+}
+
+function pecaVitrine(o) {
+  const l = [];
+  if (o.problema) l.push(o.problema);
+  if (o.beneficio) l.push(o.beneficio);
+  const det = detalhesTexto(o, 6);
+  if (det.length) l.push(det.join(" · "));
+  return l.join(" ");
+}
+
+function roteiroTikTok(o) {
+  const nomeBusca = o.nome;
+  const falas = [];
+  falas.push({ t: "0-2s", fala: o.problema ? o.problema : `Olha o que resolve isso aqui: ${o.nome}.`, cena: "Mostre o problema acontecendo, sem explicar nada ainda." });
+  falas.push({ t: "2-6s", fala: o.beneficio || "Veja o que acontece quando eu uso.", cena: `Produto em uso, bem de perto, mãos aparecendo.` });
+  const det = detalhesTexto(o, 2);
+  falas.push({ t: "6-11s", fala: det.length ? det.join(". ") + "." : "Detalhe que faz diferença no dia a dia.", cena: "Close no detalhe citado (material, medida, estampa)." });
+  falas.push({ t: "11-15s", fala: temDescontoVerificavel(o)
+      ? `Saiu de ${precoBonito(o.preco_ref)} por ${precoBonito(o.preco)}.`
+      : `Está ${precoBonito(o.preco)}.`, cena: "Antes e depois lado a lado." });
+  falas.push({ t: "15-18s", fala: `Procure por "${nomeBusca}" no link da bio. É link de afiliada, eu recebo comissão e você não paga nada a mais.`, cena: "Você olhando para a câmera, produto na mão." });
+  return {
+    gancho: falas[0].fala,
+    legendas: falas.map((f) => `${f.t} — ${f.fala}`),
+    cenas: falas.map((f, i) => `Cena ${i + 1} (${f.t}): ${f.cena}`),
+    chamada: `Procure por "${nomeBusca}" no link da bio`,
+    hashtags: hashtags(o),
+  };
+}
+
+function hashtags(o) {
+  const base = { "artigos-cristaos": ["#fé", "#versiculododia", "#presentecristao"],
+                 "casa-cozinha": ["#achadinhos", "#casaeorganizacao", "#cozinha"],
+                 "moda-acessorios": ["#look", "#achadinhosdemoda", "#acessorios"],
+                 "papelaria-educacao": ["#papelaria", "#planner", "#materialescolar"] };
+  return ["#garimpo", ...(base[o.categoria] || ["#achadinhos"])].join(" ");
+}
+
+function pecaInstagram(o) {
+  const r = roteiroTikTok(o);
+  const legenda = [
+    o.problema || o.nome,
+    o.beneficio || "",
+    detalhesTexto(o, 3).join(" · "),
+    temDescontoVerificavel(o) ? `De ${precoBonito(o.preco_ref)} por ${precoBonito(o.preco)}` : `Preço conferido: ${precoBonito(o.preco)}`,
+    "",
+    `Procure por "${o.nome}" no link da bio.`,
+    AVISO_AFILIADA,
+    "",
+    r.hashtags,
+  ].filter(Boolean).join("\n");
+  return {
+    reels: { roteiro: r.legendas, cenas: r.cenas, legenda },
+    stories: [
+      `Quadro 1: ${o.problema || o.nome}`,
+      `Quadro 2: produto em uso — ${o.beneficio || "mostre funcionando"}`,
+      `Quadro 3: preço ${precoBonito(o.preco)} + "arrasta" ou figurinha de link`,
+      `Quadro 4: "procure por ${o.nome} no link da bio" + aviso de afiliada`,
+    ],
+    carrossel: [
+      `Capa: ${o.problema || o.nome}`,
+      `Foto 2: produto inteiro`,
+      ...detalhesTexto(o, 3).map((d, i) => `Foto ${3 + i}: ${d}`),
+      `Último: preço ${precoBonito(o.preco)} e como achar na vitrine`,
+    ],
+    legenda,
+  };
+}
+
+function montarCampanha(e, oferta, canais, origem) {
+  const c = {
+    id: novoId(),
+    oferta_id: oferta.id,
+    nome: oferta.nome,
+    canais: canais.slice(),
+    status: "rascunho",
+    criado_em: agora(),
+    pecas: {
+      telegram: { texto: pecaTelegram(oferta, origem, e.config) },
+      whatsapp: { texto: pecaWhatsapp(oferta) },
+      vitrine: { texto: pecaVitrine(oferta) },
+      tiktok: roteiroTikTok(oferta),
+      instagram: pecaInstagram(oferta),
+    },
+    agenda: [],
+    resultados: {},
+    pendencias: ofertaPendencias(oferta, e),
+  };
+  return c;
+}
+
+/* =======================================================================
+   ROBÔ 4 — PUBLICAÇÃO
+   Fila com horário de Guiratinga, limite por canal, conferência antes do
+   envio e resultado registrado canal por canal.
+   ======================================================================= */
+
+const CANAIS_AUTOMATICOS = ["telegram", "vitrine"];      // o Garimpo publica sozinho
+const CANAIS_MANUAIS = ["instagram", "tiktok", "whatsapp"]; // entregam a peça pronta para você
+
+function publicadosHoje(e, canal) {
+  const hoje = dataLocalISO();
+  let n = 0;
+  for (const c of e.campanhas) {
+    const r = c.resultados && c.resultados[canal];
+    if (r && r.status === "publicado" && dataLocalISO(r.em) === hoje) n++;
+  }
+  return n;
+}
+
+function agendar(e, campanhaId, canal, quando) {
+  /* o supervisor evita duplicata: um item por campanha e canal */
+  const existe = e.fila.find((f) => f.campanha_id === campanhaId && f.canal === canal &&
+    (f.status === "espera" || f.status === "revisar"));
+  if (existe) {
+    existe.quando = quando;
+    existe.status = "espera";       // corrigiu a oferta? a peça volta para a fila
+    existe.erro = "";
+    existe.tentativas = 0;
+    return existe;
+  }
+  const item = { id: novoId(), campanha_id: campanhaId, canal, quando, tentativas: 0, status: "espera", criado_em: agora() };
+  e.fila.push(item);
+  return item;
+}
+
+async function processarFila(env) {
+  const e = await ler(env);
+  if (e._sem_kv) return { feito: 0, motivo: "KV não ligado" };
+  if (e.config.pausa_total) return { feito: 0, motivo: "pausa total ligada" };
+
+  const pendentes = e.fila.filter((f) => f.status === "espera" && f.quando <= agora());
+  if (!pendentes.length) return { feito: 0 };
+
+  let feito = 0, mudou = false;
+  for (const item of pendentes) {
+    const c = e.campanhas.find((x) => x.id === item.campanha_id);
+    const o = c ? e.ofertas.find((x) => x.id === c.oferta_id) : null;
+    if (!c || !o) { item.status = "erro"; item.erro = "campanha ou oferta apagada"; mudou = true; continue; }
+
+    if (c.status === "descartada") { item.status = "cancelado"; mudou = true; continue; }
+    if (c.status !== "aprovada" && e.config.modo === "aprovar" && !canalEmAutopiloto(e, item.canal, o.categoria)) {
+      continue; /* espera a sua aprovação */
+    }
+
+    /* conferência antes do envio */
+    const pend = ofertaPendencias(o, e);
+    if (pend.length) {
+      item.status = "revisar";
+      item.erro = "pausado para revisão: " + pend.join("; ");
+      registrar(e, "revisao", `${o.nome} (${item.canal}) pausado: ${pend.join("; ")}`);
+      mudou = true;
+      continue;
+    }
+    const canalCfg = e.config.canais[item.canal] || {};
+    if (!canalCfg.ativo) { item.status = "revisar"; item.erro = "canal desligado"; mudou = true; continue; }
+    if (publicadosHoje(e, item.canal) >= (canalCfg.limite_dia || 99)) {
+      item.quando = agora() + 6 * 3600000;    // tenta de novo em 6 horas
+      registrar(e, "limite", `Limite diário do ${item.canal} atingido; ${o.nome} remarcado.`);
+      mudou = true;
+      continue;
+    }
+    /* já publicado neste canal? não repete */
+    if (c.resultados[item.canal] && c.resultados[item.canal].status === "publicado") {
+      item.status = "feito"; mudou = true; continue;
+    }
+
+    const r = await publicarCanal(env, e, c, o, item.canal);
+    c.resultados[item.canal] = r;
+    if (r.status === "publicado" || r.status === "aguardando_voce") {
+      item.status = "feito";
+      if (r.status === "publicado") feito++;
+    } else {
+      item.tentativas++;
+      if (item.tentativas >= 3) { item.status = "erro"; }
+      else { item.quando = agora() + 15 * 60000 * item.tentativas; }
+    }
+    mudou = true;
+  }
+
+  /* a campanha fica publicada quando todos os canais automáticos saíram */
+  for (const c of e.campanhas) {
+    if (c.status === "aprovada") {
+      const auto = c.canais.filter((x) => CANAIS_AUTOMATICOS.includes(x));
+      if (auto.length && auto.every((x) => c.resultados[x] && c.resultados[x].status === "publicado")) {
+        c.status = "publicada"; mudou = true;
+      }
+    }
+  }
+  e.fila = e.fila.filter((f) => !(f.status === "feito" && f.quando < agora() - 7 * 86400000));
+  if (mudou) await gravar(env, e);
+  return { feito };
+}
+
+function canalEmAutopiloto(e, canal, categoria) {
+  const c = e.config.canais[canal];
+  if (!c || !c.autopiloto) return false;
+  if (!c.categorias || !c.categorias.length) return true;
+  return c.categorias.includes(categoria);
+}
+
+async function publicarCanal(env, e, campanha, oferta, canal) {
+  const origem = e.config.origem || "https://garimpo.diegoperes777.workers.dev";
+  const url = linkPublicavel(origem, oferta, canal);
+
+  if (canal === "vitrine") {
+    oferta.status = "ativa";
+    oferta.na_vitrine = true;
+    registrar(e, "publicado", `${oferta.nome} publicado na vitrine`);
+    return { status: "publicado", em: agora() };
+  }
+
+  if (canal === "telegram") {
+    const legenda = campanha.pecas.telegram.texto;
+    const botao = { inline_keyboard: [[{ text: "Ver a oferta na loja", url }]] };
+    let r;
+    if (oferta.imagem) {
+      r = await tg(env, "sendPhoto", { chat_id: CANAL, photo: oferta.imagem, caption: legenda, parse_mode: "Markdown", reply_markup: botao });
+    }
+    if (!r || !r.ok) {
+      r = await tg(env, "sendMessage", { chat_id: CANAL, text: legenda, parse_mode: "Markdown", reply_markup: botao, disable_web_page_preview: false });
+    }
+    if (r && r.ok) {
+      registrar(e, "publicado", `${oferta.nome} publicado no Telegram`, { msg_id: r.result && r.result.message_id });
+      return { status: "publicado", em: agora(), msg_id: r.result && r.result.message_id };
+    }
+    return { status: "falhou", em: agora(), erro: (r && r.description) || "falha no envio" };
+  }
+
+  /* Instagram, TikTok e WhatsApp: a peça fica pronta e a postagem é sua */
+  registrar(e, "manual", `${oferta.nome}: peça de ${canal} pronta, aguardando você concluir`);
+  return { status: "aguardando_voce", em: agora(), link: url };
+}
+
+/* =======================================================================
+   ROBÔ 6 — RESULTADOS: cliques por canal e comissões do CSV oficial
+   ======================================================================= */
+
+async function handleClique(pathname, url, env, ctx) {
+  const id = pathname.slice(4).split("?")[0];
+  const canal = url.searchParams.get("c") || "direto";
+  let destino = "";
+  try {
+    const e = await ler(env);
+    const o = e.ofertas.find((x) => x.id === id);
+    if (o) {
+      destino = linkComCampanha(o, canal, e.config);
+      if (ctx && ctx.waitUntil) ctx.waitUntil(contarClique(env, id, canal));
+    }
+  } catch {}
+  if (!destino) return html("<p>Oferta não encontrada. <a href='/'>Ver a vitrine</a></p>", 404);
+  return new Response(null, { status: 302, headers: { location: destino, "cache-control": "no-store" } });
+}
+
+async function contarClique(env, id, canal) {
+  if (!env.DB) return;
+  try {
+    const atual = JSON.parse((await env.DB.get("cliques")) || "{}");
+    const k = id + "|" + canal;
+    atual[k] = (atual[k] || 0) + 1;
+    const hoje = "dia|" + dataLocalISO() + "|" + canal;
+    atual[hoje] = (atual[hoje] || 0) + 1;
+    /* teto de gravações do dia: o redirecionamento continua funcionando,
+       só a contagem para, para o plano grátis nunca virar cobrança */
+    const chaveEsc = "escritas|" + dataLocalISO();
+    const feitas = (atual[chaveEsc] || 0) + 1;
+    if (feitas > 700) return;
+    atual[chaveEsc] = feitas;
+    await env.DB.put("cliques", JSON.stringify(atual));
+  } catch {}
+}
+
+function statusComissao(txt) {
+  const t = String(txt || "").toLowerCase();
+  if (/pag|paid|liberad/.test(t)) return "paga";
+  if (/aprov|conclu|complet|entreg/.test(t)) return "aprovada";
+  if (/cancel|devolv|estorn|invalid/.test(t)) return "cancelada";
+  return "estimada";
+}
+
+function lerCSV(texto) {
+  const linhas = String(texto).replace(/\r/g, "").split("\n").filter((l) => l.trim());
+  if (!linhas.length) return { cabecalho: [], linhas: [] };
+  const sep = (linhas[0].match(/;/g) || []).length > (linhas[0].match(/,/g) || []).length ? ";" : ",";
+  const parse = (l) => {
+    const out = []; let atual = "", dentro = false;
+    for (let i = 0; i < l.length; i++) {
+      const ch = l[i];
+      if (ch === '"') { if (dentro && l[i + 1] === '"') { atual += '"'; i++; } else dentro = !dentro; }
+      else if (ch === sep && !dentro) { out.push(atual); atual = ""; }
+      else atual += ch;
+    }
+    out.push(atual);
+    return out.map((x) => x.trim());
+  };
+  const cabecalho = parse(linhas[0]).map((h) => h.toLowerCase());
+  return { cabecalho, linhas: linhas.slice(1).map(parse) };
+}
+
+function acharColuna(cab, chaves) {
+  for (let i = 0; i < cab.length; i++) {
+    if (chaves.some((k) => cab[i].includes(k))) return i;
+  }
+  return -1;
+}
+
+function importarComissoes(e, texto, loja) {
+  const { cabecalho, linhas } = lerCSV(texto);
+  if (!cabecalho.length) return { lidos: 0, novos: 0, repetidos: 0, aviso: "CSV vazio." };
+  const iPedido = acharColuna(cabecalho, ["pedido", "order", "id do pedido", "order id"]);
+  const iStatus = acharColuna(cabecalho, ["status", "situa"]);
+  const iComissao = acharColuna(cabecalho, ["comiss", "commission", "ganho", "receita"]);
+  const iData = acharColuna(cabecalho, ["data", "date", "criado"]);
+  const iProduto = acharColuna(cabecalho, ["produto", "item", "nome"]);
+  if (iPedido < 0) {
+    return { lidos: linhas.length, novos: 0, repetidos: 0, aviso: "Não achei a coluna do número do pedido. Importe o relatório oficial sem alterar o cabeçalho." };
+  }
+  let novos = 0, repetidos = 0;
+  const vistos = new Set(e.pedidos.map((p) => p.chave));
+  for (const l of linhas) {
+    const idPedido = l[iPedido];
+    if (!idPedido) continue;
+    const chave = (loja || "loja") + "|" + idPedido;
+    if (vistos.has(chave)) { repetidos++; continue; }   // nunca conta o mesmo pedido duas vezes
+    vistos.add(chave);
+    novos++;
+    e.pedidos.push({
+      chave, loja: loja || "", pedido: idPedido,
+      produto: iProduto >= 0 ? l[iProduto] : "",
+      data: iData >= 0 ? l[iData] : "",
+      comissao: iComissao >= 0 ? precoNumero(l[iComissao]) : 0,
+      status: statusComissao(iStatus >= 0 ? l[iStatus] : ""),
+      importado_em: agora(),
+    });
+  }
+  registrar(e, "csv", `CSV de ${loja || "loja"}: ${novos} novos, ${repetidos} repetidos ignorados.`);
+  return { lidos: linhas.length, novos, repetidos, aviso: "" };
+}
+
+function resumoComissoes(e, dias) {
+  const limite = dias ? agora() - dias * 86400000 : 0;
+  const r = { estimada: 0, aprovada: 0, paga: 0, cancelada: 0, pedidos: 0, por_loja: {} };
+  for (const p of e.pedidos) {
+    if (limite && p.importado_em < limite) continue;
+    r.pedidos++;
+    r[p.status] = (r[p.status] || 0) + p.comissao;
+    r.por_loja[p.loja] = r.por_loja[p.loja] || { estimada: 0, aprovada: 0, paga: 0, cancelada: 0 };
+    r.por_loja[p.loja][p.status] += p.comissao;
+  }
+  return r;
+}
+
+function cliquesPorCanal(e) {
+  const r = {};
+  for (const [k, v] of Object.entries(e.cliques || {})) {
+    if (k.startsWith("dia|") || k.startsWith("escritas|")) continue;
+    const canal = k.split("|")[1] || "direto";
+    r[canal] = (r[canal] || 0) + v;
+  }
+  return r;
+}
+function cliquesPorCategoria(e) {
+  const r = {};
+  for (const [k, v] of Object.entries(e.cliques || {})) {
+    if (k.startsWith("dia|") || k.startsWith("escritas|")) continue;
+    const o = e.ofertas.find((x) => x.id === k.split("|")[0]);
+    const cat = (o && o.categoria) || "sem categoria";
+    r[cat] = (r[cat] || 0) + v;
+  }
+  return r;
+}
+function cliquesDaOferta(e, id) {
+  let n = 0;
+  for (const [k, v] of Object.entries(e.cliques || {})) {
+    if (!k.startsWith("dia|") && !k.startsWith("escritas|") && k.split("|")[0] === id) n += v;
+  }
+  return n;
+}
+
+/* =======================================================================
+   ROBÔ 7 — SUPERVISOR: o que precisa de você, avisos e resumo diário
+   ======================================================================= */
+
+function precisaDeMim(e) {
+  const t = [];
+  for (const o of e.ofertas) {
+    if (o.status === "pausada") continue;
+    if (o.link && !o.link_confirmado) {
+      t.push({ acao: "Confirmar link da " + (LOJAS[o.loja] ? LOJAS[o.loja].nome : "loja"), alvo: o.nome, tela: "produtos", id: o.id });
+    } else if (!o.link) {
+      t.push({ acao: "Inserir link de afiliada", alvo: o.nome, tela: "produtos", id: o.id });
+    }
+    if (o.validade && o.validade < agora() && o.status === "ativa") {
+      t.push({ acao: "Conferir preço (validade vencida)", alvo: o.nome, tela: "produtos", id: o.id });
+    }
+  }
+  for (const c of e.campanhas) {
+    if (c.status === "rascunho") {
+      t.push({ acao: "Aprovar campanha", alvo: c.nome, tela: "campanhas", id: c.id });
+    }
+    for (const canal of CANAIS_MANUAIS) {
+      const r = c.resultados && c.resultados[canal];
+      if (r && r.status === "aguardando_voce") {
+        t.push({ acao: "Concluir publicação no " + nomeCanal(canal), alvo: c.nome, tela: "campanhas", id: c.id });
+      }
+    }
+  }
+  for (const f of e.fila) {
+    if (f.status === "revisar") {
+      const c = e.campanhas.find((x) => x.id === f.campanha_id);
+      t.push({ acao: "Revisar peça pausada", alvo: (c ? c.nome : "campanha") + " — " + (f.erro || ""), tela: "calendario", id: f.id });
+    }
+  }
+  return t;
+}
+
+function nomeCanal(c) {
+  return { telegram: "Telegram", instagram: "Instagram", tiktok: "TikTok", whatsapp: "WhatsApp", vitrine: "Vitrine" }[c] || c;
+}
+
+async function rotinaSupervisor(env) {
+  const e = await ler(env);
+  if (e._sem_kv) return;
+  let mudou = false;
+
+  /* tira da vitrine o que venceu */
+  for (const o of e.ofertas) {
+    if (o.status === "ativa" && o.validade && o.validade < agora() - 86400000) {
+      o.status = "vencida"; o.na_vitrine = false; mudou = true;
+      registrar(e, "vencida", `${o.nome} saiu da vitrine por validade vencida.`);
+    }
+  }
+
+  /* resumo diário no seu Telegram privado */
+  const cfg = e.config.resumo_diario;
+  if (cfg.ativo && horaLocal() >= (cfg.hora || "20:00") && e.config.ultimo_resumo !== dataLocalISO()) {
+    e.config.ultimo_resumo = dataLocalISO();
+    mudou = true;
+    await enviarResumo(env, e);
+  }
+  if (mudou) await gravar(env, e);
+}
+
+async function enviarResumo(env, e) {
+  const { admin } = seg(env);
+  const hoje = dataLocalISO();
+  const publicados = [];
+  for (const c of e.campanhas) {
+    for (const [canal, r] of Object.entries(c.resultados || {})) {
+      if (r.status === "publicado" && dataLocalISO(r.em) === hoje) publicados.push(`${c.nome} (${nomeCanal(canal)})`);
+    }
+  }
+  const tarefas = precisaDeMim(e);
+  const cm = resumoComissoes(e, 30);
+  const topo = e.ofertas
+    .map((o) => ({ nome: o.nome, n: cliquesDaOferta(e, o.id) }))
+    .filter((x) => x.n > 0).sort((a, b) => b.n - a.n).slice(0, 3);
+
+  const l = [`📊 *Garimpo — resumo de ${carimbo().slice(0, 5)}*`, ""];
+  l.push(publicados.length ? `Publicado hoje: ${publicados.length}\n• ` + publicados.slice(0, 8).join("\n• ") : "Nada publicado hoje.");
+  l.push("");
+  l.push(tarefas.length ? `Precisa de você: ${tarefas.length}\n• ` + tarefas.slice(0, 6).map((t) => `${t.acao} — ${t.alvo}`).join("\n• ") : "Nada esperando por você. 👏");
+  l.push("");
+  l.push(topo.length ? "Mais cliques:\n• " + topo.map((t) => `${t.nome}: ${t.n}`).join("\n• ") : "Cliques: dado indisponível hoje.");
+  l.push("");
+  l.push(e.pedidos.length
+    ? `Comissões (30 dias): estimada R$ ${cm.estimada.toFixed(2)} · aprovada R$ ${cm.aprovada.toFixed(2)} · paga R$ ${cm.paga.toFixed(2)}`
+    : "Comissões: dado indisponível (importe o CSV da loja em Comissões).");
+  await tg(env, "sendMessage", { chat_id: admin, text: l.join("\n"), parse_mode: "Markdown" });
+}
+
+/* =======================================================================
+   ROBÔ 5 — ATENDIMENTO + comandos do bot
+   ======================================================================= */
+
+async function handleTelegram(request, env, ctx) {
+  let up = {};
+  try { up = await request.json(); } catch { return new Response("ok"); }
+  const { admin } = seg(env);
+
+  if (up.callback_query) {
+    await handleBotao(env, up.callback_query, admin);
+    return new Response("ok");
+  }
+  const msg = up.message;
+  if (!msg || !msg.chat) return new Response("ok");
+  const chatId = String(msg.chat.id);
+  const texto = String(msg.text || "").trim();
+
+  if (chatId !== admin) {
+    await atendimento(env, chatId, texto, msg);
+    return new Response("ok");
+  }
+
+  const e = await ler(env);
+  e.config.origem = e.config.origem || "https://garimpo.diegoperes777.workers.dev";
+  const { chave } = seg(env);
+  const linkPainel = `${e.config.origem}/app?k=${encodeURIComponent(chave)}`;
+  const resp = (t, extra) => tg(env, "sendMessage", { chat_id: chatId, text: t, parse_mode: "Markdown", disable_web_page_preview: true, ...(extra || {}) });
+
+  /* ---- /add Nome | Preço | Link | Imagem  (continua igual ao de antes) ---- */
+  if (/^\/add\b/i.test(texto)) {
+    const partes = texto.replace(/^\/add\s*/i, "").split("|").map((x) => x.trim());
+    if (partes.length < 3 || !partes[0]) {
+      await resp("Use assim:\n`/add Nome | Preço | Link | Imagem`\n\nA imagem é opcional. Para cadastrar com categoria, benefício e agendamento, abra o painel:\n" + linkPainel);
+      return new Response("ok");
+    }
+    const [nome, preco, link, imagem] = partes;
+    const a = analisarLink(link, "");
+    const o = {
+      id: novoId(), nome, preco, preco_ref: "", preco_ref_fonte: "",
+      link, link_confirmado: true, imagem: imagem || "", loja: a.loja,
+      categoria: "", beneficio: "", problema: "", detalhes: {},
+      fonte: "cadastro pelo /add", consultado_em: agora(), validade: 0,
+      status: "ativa", na_vitrine: true, criado_em: agora(),
+    };
+    if (!a.ok) {
+      await resp("⚠️ " + a.aviso + "\nNão cadastrei. Confira o link e mande de novo.");
+      return new Response("ok");
+    }
+    e.ofertas.unshift(o);
+    const c = montarCampanha(e, o, ["telegram", "vitrine"], e.config.origem);
+    c.status = "aprovada";
+    e.campanhas.unshift(c);
+    await gravar(env, e);
+
+    const r = await publicarCanal(env, e, c, o, "telegram");
+    c.resultados.telegram = r;
+    c.resultados.vitrine = { status: "publicado", em: agora() };
+    if (r.status === "publicado") c.status = "publicada";
+    await gravar(env, e);
+
+    await resp(r.status === "publicado"
+      ? `✅ *${nome}* no canal e na vitrine.\nID: \`${o.id}\`\n\nFalta categoria e benefício para gerar as peças de TikTok e Instagram: ${linkPainel}`
+      : `⚠️ Salvei na vitrine, mas o canal recusou: ${r.erro}\nID: \`${o.id}\``);
+    return new Response("ok");
+  }
+
+  if (/^\/listar\b/i.test(texto)) {
+    if (!e.ofertas.length) { await resp("Nenhuma oferta cadastrada."); return new Response("ok"); }
+    const l = e.ofertas.slice(0, 25).map((o) => {
+      const pend = ofertaPendencias(o, e).length;
+      return `• ${o.nome} — ${precoBonito(o.preco)} ${o.status === "ativa" ? "" : "(" + o.status + ")"}${pend ? " ⚠️" + pend : ""}\n  \`${o.id}\` · ${cliquesDaOferta(e, o.id)} cliques`;
+    }).join("\n");
+    await resp(`*Ofertas (${e.ofertas.length})*\n${l}\n\nPainel: ${linkPainel}`);
+    return new Response("ok");
+  }
+
+  if (/^\/remover\b/i.test(texto)) {
+    const id = texto.replace(/^\/remover\s*/i, "").trim();
+    const i = e.ofertas.findIndex((o) => o.id === id);
+    if (i < 0) { await resp("Não achei esse ID. Use /listar para ver os IDs."); return new Response("ok"); }
+    const nome = e.ofertas[i].nome;
+    e.ofertas.splice(i, 1);
+    await gravar(env, e);
+    await resp(`🗑️ *${nome}* removido da vitrine.`);
+    return new Response("ok");
+  }
+
+  if (/^\/pausar\b/i.test(texto)) {
+    e.config.pausa_total = true; registrar(e, "pausa", "Pausa total ligada pelo Telegram.");
+    await gravar(env, e);
+    await resp("⏸️ *Todas as publicações pausadas.* Nada sai até você mandar /retomar.");
+    return new Response("ok");
+  }
+  if (/^\/retomar\b/i.test(texto)) {
+    e.config.pausa_total = false; registrar(e, "pausa", "Pausa total desligada pelo Telegram.");
+    await gravar(env, e);
+    await resp("▶️ Publicações liberadas.");
+    if (ctx && ctx.waitUntil) ctx.waitUntil(processarFila(env));
+    return new Response("ok");
+  }
+  if (/^\/resumo\b/i.test(texto)) { await enviarResumo(env, e); return new Response("ok"); }
+  if (/^\/fila\b/i.test(texto)) {
+    const f = e.fila.filter((x) => x.status === "espera");
+    await resp(f.length
+      ? "*Na fila:*\n" + f.slice(0, 15).map((x) => {
+          const c = e.campanhas.find((y) => y.id === x.campanha_id);
+          return `• ${carimbo(x.quando)} — ${nomeCanal(x.canal)} — ${c ? c.nome : "?"}`;
+        }).join("\n")
+      : "Fila vazia.");
+    return new Response("ok");
+  }
+
+  await resp([
+    "*Garimpo · Comissão Fácil IA*",
+    "",
+    "`/add Nome | Preço | Link | Imagem` — publica no canal e na vitrine",
+    "`/listar` · `/remover <id>`",
+    "`/pausar` · `/retomar` · `/fila` · `/resumo`",
+    "",
+    "Painel no celular: " + linkPainel,
+  ].join("\n"));
+  return new Response("ok");
+}
+
+async function handleBotao(env, cq, admin) {
+  const chatId = String(cq.from && cq.from.id);
+  const dados = String(cq.data || "");
+  const responder = (t) => tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: t, show_alert: false });
+  if (chatId !== admin) return responder("Só a dona da conta aprova campanhas.");
+
+  const e = await ler(env);
+  const [acao, id] = dados.split(":");
+  const c = e.campanhas.find((x) => x.id === id);
+  if (!c) return responder("Campanha não encontrada.");
+  const o = e.ofertas.find((x) => x.id === c.oferta_id);
+
+  if (acao === "ap") {
+    const pend = o ? ofertaPendencias(o, e) : ["oferta apagada"];
+    if (pend.length) { await responder("Falta: " + pend.join("; ")); return; }
+    c.status = "aprovada";
+    for (const canal of c.canais) agendar(e, c.id, canal, agora());
+    registrar(e, "aprovada", `${c.nome} aprovada pelo Telegram.`);
+    await gravar(env, e);
+    await responder("Aprovada. Publicando.");
+    await processarFila(env);
+    await tg(env, "editMessageReplyMarkup", { chat_id: chatId, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [[{ text: "✅ Aprovada", callback_data: "x:0" }]] } });
+    return;
+  }
+  if (acao === "ds") {
+    c.status = "descartada";
+    e.fila = e.fila.filter((f) => f.campanha_id !== c.id);
+    registrar(e, "descartada", `${c.nome} descartada pelo Telegram.`);
+    await gravar(env, e);
+    await responder("Descartada.");
+    await tg(env, "editMessageReplyMarkup", { chat_id: chatId, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [[{ text: "🗑️ Descartada", callback_data: "x:0" }]] } });
+    return;
+  }
+  return responder("");
+}
+
+async function atendimento(env, chatId, texto, msg) {
+  const e = await ler(env);
+  const { admin } = seg(env);
+  const nome = (msg.from && (msg.from.first_name || msg.from.username)) || "pessoa";
+
+  if (/^sair$|^\/sair$|^parar$/i.test(texto)) {
+    e.assinantes.telegram = (e.assinantes.telegram || []).filter((x) => x !== chatId);
+    await gravar(env, e);
+    await tg(env, "sendMessage", { chat_id: chatId, text: "Pronto, não envio mais ofertas para você. Se quiser voltar, mande OFERTAS." });
+    return;
+  }
+  if (/^ofertas$/i.test(texto)) {
+    if (!(e.assinantes.telegram || []).includes(chatId)) e.assinantes.telegram.push(chatId);
+    await gravar(env, e);
+    await tg(env, "sendMessage", { chat_id: chatId, text: "Combinado! Você vai receber os achadinhos. Para parar, mande SAIR." });
+    return;
+  }
+
+  /* procura a oferta pelas palavras da pergunta e responde só o que está confirmado */
+  const palavras = texto.toLowerCase().split(/\s+/).filter((p) => p.length > 3);
+  let melhor = null, pontos = 0;
+  for (const o of e.ofertas) {
+    if (o.status !== "ativa") continue;
+    const alvo = (o.nome + " " + (o.beneficio || "")).toLowerCase();
+    let p = 0;
+    for (const w of palavras) if (alvo.includes(w)) p++;
+    if (p > pontos) { pontos = p; melhor = o; }
+  }
+
+  if (melhor && pontos >= 1) {
+    const origem = e.config.origem || "https://garimpo.diegoperes777.workers.dev";
+    const l = [`*${melhor.nome}*`];
+    if (melhor.beneficio) l.push(melhor.beneficio);
+    const det = detalhesTexto(melhor, 6);
+    if (det.length) l.push(det.join("\n"));
+    l.push(`Preço conferido em ${carimbo(melhor.consultado_em)}: *${precoBonito(melhor.preco)}*`);
+    l.push("");
+    l.push(`Frete, prazo e condições aparecem na página do produto depois que você informa o CEP — é lá que a ${LOJAS[melhor.loja] ? LOJAS[melhor.loja].nome : "loja"} calcula para o seu endereço.`);
+    l.push("");
+    l.push(AVISO_AFILIADA);
+    await tg(env, "sendMessage", {
+      chat_id: chatId, text: l.join("\n"), parse_mode: "Markdown",
+      reply_markup: { inline_keyboard: [[{ text: "Abrir na loja", url: linkPublicavel(origem, melhor, "atendimento") }]] },
+    });
+    return;
+  }
+
+  /* sem resposta confirmada: encaminha para você */
+  await tg(env, "sendMessage", { chat_id: chatId, text: "Boa pergunta! Não tenho esse dado confirmado aqui. Vou verificar e te respondo." });
+  await tg(env, "sendMessage", {
+    chat_id: admin, parse_mode: "Markdown",
+    text: `📩 *Pergunta sem resposta confirmada*\nDe: ${nome} (\`${chatId}\`)\n\n"${texto}"`,
+  });
+}
+
+/* =======================================================================
+   API DO PAINEL
+   ======================================================================= */
+
+async function handleApi(p, url, request, env, ctx) {
+  /* a lista de produtos da vitrine continua pública, como já era */
+  if (p === "/api/produtos") {
+    const e = await ler(env);
+    return jsonOk(e.ofertas.filter((o) => o.status === "ativa").map(paraFormatoAntigo));
+  }
+
+  const { chave } = seg(env);
+  if (!chave) return Response.json({ erro: FALTA_CHAVE }, { status: 403 });
+  const k = url.searchParams.get("k") || request.headers.get("x-garimpo-key") || "";
+  if (k !== chave) return Response.json({ erro: "Senha do painel inválida. Abra o link completo, com ?k=sua-senha." }, { status: 403 });
+
+  const e = await ler(env);
+  if (e._sem_kv) return Response.json({ erro: "KV não ligado: Settings > Bindings > DB = garimpo-dados" }, { status: 500 });
+  const origemAntiga = e.config.origem;
+  e.config.origem = url.origin;
+
+  let corpo = {};
+  if (request.method === "POST") { try { corpo = await request.json(); } catch { corpo = {}; } }
+
+  /* ---------- estado completo ---------- */
+  if (p === "/api/estado") {
+    if (origemAntiga !== url.origin) await gravar(env, e);   // só grava quando muda de endereço
+    return jsonOk({
+      config: e.config,
+      categorias: e.categorias,
+      campos_categoria: CAMPOS_CATEGORIA,
+      ofertas: e.ofertas.map((o) => ({ ...o, pendencias: ofertaPendencias(o, e), cliques: cliquesDaOferta(e, o.id) })),
+      campanhas: e.campanhas.slice(0, 60),
+      fila: e.fila.filter((f) => f.status === "espera" || f.status === "revisar").sort((a, b) => a.quando - b.quando),
+      tarefas: precisaDeMim(e),
+      comissoes: { total: resumoComissoes(e, 0), mes: resumoComissoes(e, 30), pedidos: e.pedidos.length },
+      cliques: { por_canal: cliquesPorCanal(e), por_categoria: cliquesPorCategoria(e) },
+      conexoes: statusConexoes(e, !!seg(env).token),
+      log: e.log.slice(-40).reverse(),
+      agora: epochParaLocalInput(agora()),
+      fuso: FUSO_NOME,
+      origem: url.origin,
+    });
+  }
+
+  /* ---------- ofertas ---------- */
+  if (p === "/api/oferta") {
+    const d = corpo.oferta || {};
+    let o = e.ofertas.find((x) => x.id === d.id);
+    const a = analisarLink(d.link, d.loja);
+    if (!o) {
+      o = { id: novoId(), criado_em: agora(), status: "ativa", na_vitrine: true, detalhes: {} };
+      e.ofertas.unshift(o);
+    }
+    Object.assign(o, {
+      nome: (d.nome || "").trim(),
+      preco: d.preco || "",
+      preco_ref: d.preco_ref || "",
+      preco_ref_fonte: d.preco_ref_fonte || "",
+      link: (d.link || "").trim(),
+      link_confirmado: !!d.link_confirmado,
+      imagem: (d.imagem || "").trim(),
+      loja: d.loja || a.loja,
+      categoria: d.categoria || "",
+      beneficio: d.beneficio || "",
+      problema: d.problema || "",
+      detalhes: d.detalhes || o.detalhes || {},
+      fonte: d.fonte || o.fonte || "cadastro pelo painel",
+      consultado_em: d.consultado_em ? localParaEpoch(d.consultado_em) : (o.consultado_em || agora()),
+      validade: d.validade ? localParaEpoch(d.validade) : 0,
+      status: d.status || o.status || "ativa",
+    });
+    registrar(e, "oferta", `${o.nome} salva.`);
+    await gravar(env, e);
+    return jsonOk({ ok: true, id: o.id, pendencias: ofertaPendencias(o, e), aviso: a.ok ? "" : a.aviso });
+  }
+
+  if (p === "/api/oferta/apagar") {
+    e.ofertas = e.ofertas.filter((o) => o.id !== corpo.id);
+    e.campanhas = e.campanhas.filter((c) => c.oferta_id !== corpo.id);
+    await gravar(env, e);
+    return jsonOk({ ok: true });
+  }
+
+  /* ---------- campanhas ---------- */
+  if (p === "/api/campanha/criar") {
+    const o = e.ofertas.find((x) => x.id === corpo.oferta_id);
+    if (!o) return Response.json({ erro: "oferta não encontrada" }, { status: 404 });
+    const canais = (corpo.canais && corpo.canais.length ? corpo.canais : ["telegram", "vitrine"]);
+    const c = montarCampanha(e, o, canais, url.origin);
+    e.campanhas.unshift(c);
+    registrar(e, "campanha", `Campanha criada para ${o.nome}.`);
+    await gravar(env, e);
+    return jsonOk({ ok: true, campanha: c });
+  }
+
+  if (p === "/api/campanha/salvar") {
+    const c = e.campanhas.find((x) => x.id === corpo.id);
+    if (!c) return Response.json({ erro: "campanha não encontrada" }, { status: 404 });
+    if (corpo.pecas) c.pecas = { ...c.pecas, ...corpo.pecas };
+    if (corpo.canais) c.canais = corpo.canais;
+    await gravar(env, e);
+    return jsonOk({ ok: true });
+  }
+
+  if (p === "/api/campanha/acao") {
+    const c = e.campanhas.find((x) => x.id === corpo.id);
+    if (!c) return Response.json({ erro: "campanha não encontrada" }, { status: 404 });
+    const o = e.ofertas.find((x) => x.id === c.oferta_id);
+
+    if (corpo.acao === "aprovar") {
+      const pend = o ? ofertaPendencias(o, e) : ["oferta apagada"];
+      if (pend.length) return jsonOk({ ok: false, pendencias: pend });
+      c.status = "aprovada";
+      const quando = corpo.quando ? localParaEpoch(corpo.quando) : agora();
+      c.agenda = c.canais.map((canal) => ({ canal, quando }));
+      for (const canal of c.canais) agendar(e, c.id, canal, quando);
+      registrar(e, "aprovada", `${c.nome} aprovada para ${carimbo(quando)}.`);
+      await gravar(env, e);
+      if (quando <= agora() && ctx && ctx.waitUntil) ctx.waitUntil(processarFila(env));
+      return jsonOk({ ok: true });
+    }
+    if (corpo.acao === "descartar") {
+      c.status = "descartada";
+      e.fila = e.fila.filter((f) => f.campanha_id !== c.id);
+      await gravar(env, e);
+      return jsonOk({ ok: true });
+    }
+    if (corpo.acao === "concluir_manual") {
+      c.resultados[corpo.canal] = { status: "publicado", em: agora(), por: "você" };
+      registrar(e, "publicado", `${c.nome} marcado como publicado no ${nomeCanal(corpo.canal)} por você.`);
+      await gravar(env, e);
+      return jsonOk({ ok: true });
+    }
+    if (corpo.acao === "pedir_aprovacao_telegram") {
+      await mandarPreviaTelegram(env, e, c, o);
+      await gravar(env, e);
+      return jsonOk({ ok: true });
+    }
+    return Response.json({ erro: "ação desconhecida" }, { status: 400 });
+  }
+
+  /* ---------- fila / config / categorias / csv / conexões ---------- */
+  if (p === "/api/fila/processar") {
+    await gravar(env, e);
+    const r = await processarFila(env);
+    return jsonOk({ ok: true, ...r });
+  }
+  if (p === "/api/fila/remover") {
+    e.fila = e.fila.filter((f) => f.id !== corpo.id);
+    await gravar(env, e);
+    return jsonOk({ ok: true });
+  }
+
+  if (p === "/api/config") {
+    e.config = { ...e.config, ...(corpo.config || {}) };
+    if (corpo.config && corpo.config.canais) e.config.canais = { ...e.config.canais, ...corpo.config.canais };
+    registrar(e, "config", "Configuração alterada.");
+    await gravar(env, e);
+    return jsonOk({ ok: true, config: e.config });
+  }
+  if (p === "/api/pausa") {
+    e.config.pausa_total = !!corpo.valor;
+    registrar(e, "pausa", e.config.pausa_total ? "Pausa total ligada." : "Pausa total desligada.");
+    await gravar(env, e);
+    return jsonOk({ ok: true, pausa_total: e.config.pausa_total });
+  }
+  if (p === "/api/categoria") {
+    const c = corpo.categoria || {};
+    const slug = (c.slug || c.nome || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    if (!slug) return Response.json({ erro: "nome inválido" }, { status: 400 });
+    const ja = e.categorias.find((x) => x.slug === slug);
+    if (ja) { ja.nome = c.nome || ja.nome; if (c.ativa !== undefined) ja.ativa = !!c.ativa; }
+    else e.categorias.push({ slug, nome: c.nome || slug, ativa: c.ativa !== false });
+    await gravar(env, e);
+    return jsonOk({ ok: true, categorias: e.categorias });
+  }
+  if (p === "/api/csv") {
+    const r = importarComissoes(e, corpo.texto || "", corpo.loja || "");
+    await gravar(env, e);
+    return jsonOk({ ok: true, ...r, comissoes: resumoComissoes(e, 0) });
+  }
+  if (p === "/api/testar-telegram") {
+    const { admin } = seg(env);
+    const r = await tg(env, "sendMessage", { chat_id: admin, text: "✅ Teste do Garimpo: o painel está falando com o bot." });
+    const r2 = await tg(env, "getChat", { chat_id: CANAL });
+    e.conexoes.telegram = { validado_em: r.ok ? agora() : 0, canal_ok: !!(r2 && r2.ok), erro: r.ok ? "" : (r.description || "") };
+    await gravar(env, e);
+    return jsonOk({ ok: !!r.ok, canal: r2 && r2.ok ? "ok" : (r2 && r2.description) || "sem acesso ao canal", erro: r.description || "" });
+  }
+  return Response.json({ erro: "rota não encontrada" }, { status: 404 });
+}
+
+async function mandarPreviaTelegram(env, e, c, o) {
+  const { admin } = seg(env);
+  const pend = o ? ofertaPendencias(o, e) : ["oferta apagada"];
+  const texto = [
+    "*Aprovar esta campanha?*", "",
+    c.pecas.telegram.texto, "",
+    `Canais: ${c.canais.map(nomeCanal).join(", ")}`,
+    pend.length ? "⚠️ Falta: " + pend.join("; ") : "Tudo conferido.",
+  ].join("\n");
+  const botoes = { inline_keyboard: [[{ text: "✅ Aprovar e publicar", callback_data: "ap:" + c.id }, { text: "🗑️ Descartar", callback_data: "ds:" + c.id }]] };
+  if (o && o.imagem) {
+    const r = await tg(env, "sendPhoto", { chat_id: admin, photo: o.imagem, caption: texto, parse_mode: "Markdown", reply_markup: botoes });
+    if (r && r.ok) return r;
+  }
+  return tg(env, "sendMessage", { chat_id: admin, text: texto, parse_mode: "Markdown", reply_markup: botoes, disable_web_page_preview: true });
+}
+
+/* ---------- central de conexões: o que de fato funciona ---------- */
+function statusConexoes(e, temToken) {
+  const tgOk = !!(e.conexoes.telegram && e.conexoes.telegram.validado_em);
+  const F = (v) => v;
+  return [
+    {
+      id: "telegram", nome: "Telegram — canal @ogarimpobr", via: "Bot @OGarimpoBrBot (token no servidor)",
+      estado: tgOk ? "conectado" : (temToken ? "não validado" : "falta o BOT_TOKEN"),
+      funcoes: { consulta: "na", links: "na", materiais: "na", publicar: tgOk ? "ok" : "testar", agendar: "ok", metricas: "parcial" },
+      obs: !temToken ? FALTA_TOKEN
+        : (tgOk ? "Publica, agenda e registra o envio. Cliques contados pelo nosso redirecionador."
+                : "Toque em “Testar conexão” para validar antes de marcar como conectado."),
+    },
+    {
+      id: "vitrine", nome: "Vitrine pública (link da bio)", via: "Este próprio Worker",
+      estado: "conectado",
+      funcoes: { consulta: "na", links: "ok", materiais: "ok", publicar: "ok", agendar: "ok", metricas: "ok" },
+      obs: "Busca, categorias e contagem de cliques por canal já funcionam.",
+    },
+    {
+      id: "shopee", nome: "Shopee Afiliados", via: "Painel oficial de afiliados",
+      estado: "link colado",
+      funcoes: { consulta: "credencial", links: "manual", materiais: "credencial", publicar: "na", agendar: "na", metricas: "csv" },
+      obs: "A API de afiliados exige aprovação. Até lá: gere o link no painel da Shopee e cole aqui — os parâmetros são preservados. Comissões entram por CSV.",
+    },
+    {
+      id: "mercadolivre", nome: "Mercado Livre Afiliados", via: "Painel oficial de afiliados",
+      estado: "link colado",
+      funcoes: { consulta: "credencial", links: "manual", materiais: "credencial", publicar: "na", agendar: "na", metricas: "csv" },
+      obs: "Mesmo caminho da Shopee: link gerado no painel oficial e relatório em CSV.",
+    },
+    {
+      id: "tiktokshop", nome: "TikTok Shop para Criadores", via: "App do TikTok",
+      estado: "link colado",
+      funcoes: { consulta: "credencial", links: "manual", materiais: "credencial", publicar: "manual", agendar: "na", metricas: "csv" },
+      obs: "Quando o produto estiver na sua vitrine do TikTok Shop, prefira o vínculo pelo app; aqui fica o roteiro e a chamada.",
+    },
+    {
+      id: "instagram", nome: "Instagram", via: "Publicação no app",
+      estado: "peça pronta",
+      funcoes: { consulta: "na", links: "ok", materiais: "ok", publicar: "manual", agendar: "manual", metricas: "indisponivel" },
+      obs: "A publicação automática exige conta profissional e aprovação da Meta. O Garimpo entrega Reels, Stories e carrossel com legenda e o botão “Concluir publicação”.",
+    },
+    {
+      id: "tiktok", nome: "TikTok (perfil)", via: "Publicação no app",
+      estado: "peça pronta",
+      funcoes: { consulta: "na", links: "ok", materiais: "ok", publicar: "manual", agendar: "manual", metricas: "indisponivel" },
+      obs: "Roteiro com demonstração nos primeiros segundos, lista de cenas para filmar e legendas prontas.",
+    },
+    {
+      id: "whatsapp", nome: "WhatsApp Business", via: "Lista de interessados",
+      estado: "peça pronta",
+      funcoes: { consulta: "na", links: "ok", materiais: "ok", publicar: "manual", agendar: "manual", metricas: "indisponivel" },
+      obs: "Envio automático exige a API oficial aprovada. Só envie a quem pediu; toda mensagem já sai com a forma de sair.",
+    },
+  ].map((x) => F(x));
+}
+
+/* =======================================================================
+   VITRINE PÚBLICA — abre no celular, serve de link da bio
+   ======================================================================= */
+
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function linkSeguro(u) {
+  const s = String(u || "").trim();
+  return /^https:\/\//i.test(s) || /^http:\/\//i.test(s) ? s : "";
+}
+
+async function renderVitrine(env, catSlug) {
+  const e = await ler(env);
+  const cats = e.categorias.filter((c) => c.ativa);
+  const atual = cats.find((c) => c.slug === catSlug);
+  const visiveis = e.ofertas.filter((o) => {
+    if (o.status !== "ativa") return false;                 // vencidas saem da vitrine
+    if (o.validade && o.validade < agora() - 86400000) return false;
+    if (!o.link) return false;
+    if (catSlug && o.categoria !== catSlug) return false;
+    return true;
+  });
+
+  const chips = [
+    `<a class="chip ${catSlug ? "" : "on"}" href="/">Todas</a>`,
+    ...cats.map((c) => `<a class="chip ${catSlug === c.slug ? "on" : ""}" href="/c/${esc(c.slug)}">${esc(c.nome)}</a>`),
+  ].join("");
+
+  const cards = visiveis.map((o) => {
+    const img = linkSeguro(o.imagem);
+    const det = detalhesTexto(o, 3).join(" · ");
+    const desc = temDescontoVerificavel(o)
+      ? `<p class="preco"><s>${esc(precoBonito(o.preco_ref))}</s> <b>${esc(precoBonito(o.preco))}</b> <span class="off">−${descontoPct(o)}%</span></p>`
+      : `<p class="preco"><b>${esc(precoBonito(o.preco))}</b></p>`;
+    return `<article class="card" data-busca="${esc((o.nome + " " + (o.beneficio || "") + " " + det).toLowerCase())}">
+      ${img ? `<img src="${esc(img)}" alt="${esc(o.nome)}" loading="lazy">` : `<div class="semfoto">sem foto</div>`}
+      <div class="corpo">
+        <h2>${esc(o.nome)}</h2>
+        ${o.beneficio ? `<p class="ben">${esc(o.beneficio)}</p>` : ""}
+        ${det ? `<p class="det">${esc(det)}</p>` : ""}
+        ${desc}
+        <p class="loja">${esc(LOJAS[o.loja] ? LOJAS[o.loja].nome : "Loja")} · conferido em ${esc(carimbo(o.consultado_em))}</p>
+        <a class="btn" href="/ir/${esc(o.id)}?c=vitrine" rel="nofollow sponsored" target="_blank">Ver na loja</a>
+      </div>
+    </article>`;
+  }).join("");
+
+  return `<!DOCTYPE html>
+<html lang="pt-BR"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Garimpo · Achadinhos${atual ? " · " + esc(atual.nome) : ""}</title>
+<meta name="description" content="Achadinhos garimpados por mim na Shopee, Mercado Livre e TikTok Shop.">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f6f6f6;color:#1d1d1f;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{background:#fff;padding:18px 16px 10px;position:sticky;top:0;z-index:5;box-shadow:0 1px 0 #eee}
+h1{margin:0;font-size:22px;letter-spacing:-.3px}
+h1 span{color:#ee4d2d}
+.sub{margin:4px 0 12px;color:#6b6b70;font-size:13px}
+input[type=search]{width:100%;padding:12px 14px;border:1px solid #e3e3e5;border-radius:12px;font-size:16px;background:#fafafa}
+.chips{display:flex;gap:8px;overflow-x:auto;padding:12px 0 2px;scrollbar-width:none}
+.chips::-webkit-scrollbar{display:none}
+.chip{flex:0 0 auto;padding:8px 14px;border-radius:999px;background:#f1f1f3;color:#1d1d1f;text-decoration:none;font-size:14px;white-space:nowrap}
+.chip.on{background:#ee4d2d;color:#fff}
+main{padding:14px 16px 40px;display:grid;gap:14px}
+.card{background:#fff;border-radius:16px;overflow:hidden;display:flex;gap:12px;padding:12px;align-items:flex-start}
+.card img,.semfoto{width:108px;height:108px;border-radius:12px;object-fit:cover;flex:0 0 auto;background:#f1f1f3}
+.semfoto{display:flex;align-items:center;justify-content:center;color:#9a9aa0;font-size:12px}
+.corpo{min-width:0;flex:1}
+h2{margin:0 0 4px;font-size:16px;line-height:1.25}
+.ben{margin:0 0 4px;font-size:13px;color:#3a3a3e}
+.det{margin:0 0 6px;font-size:12px;color:#6b6b70}
+.preco{margin:0 0 4px;font-size:15px}
+.preco b{color:#ee4d2d;font-size:17px}
+.preco s{color:#9a9aa0;font-size:13px;margin-right:4px}
+.off{background:#fff1ee;color:#ee4d2d;border-radius:6px;padding:1px 6px;font-size:12px}
+.loja{margin:0 0 8px;font-size:11px;color:#9a9aa0}
+.btn{display:inline-block;background:#ee4d2d;color:#fff;text-decoration:none;padding:9px 16px;border-radius:10px;font-size:14px;font-weight:600}
+.vazio{background:#fff;border-radius:16px;padding:26px 18px;text-align:center;color:#6b6b70}
+footer{padding:0 16px 34px;color:#9a9aa0;font-size:11px;line-height:1.5;text-align:center}
+</style></head><body>
+<header>
+  <h1>Garimpo <span>·</span> Achadinhos</h1>
+  <p class="sub">${atual ? esc(atual.nome) + " · " : ""}${visiveis.length} ofertas garimpadas</p>
+  <input type="search" id="q" placeholder="Procure pelo nome do produto" autocomplete="off">
+  <div class="chips">${chips}</div>
+</header>
+<main id="lista">
+  ${cards || `<div class="vazio">Nenhuma oferta aqui agora. Volte mais tarde!</div>`}
+</main>
+<footer>
+  Links de afiliada: eu recebo uma comissão pelas compras feitas por aqui, sem custo a mais para você.<br>
+  Preço, frete e disponibilidade são conferidos na página do produto, na própria loja.
+</footer>
+<script>
+var q=document.getElementById("q"),lista=document.getElementById("lista");
+q.addEventListener("input",function(){
+  var t=q.value.toLowerCase().trim(), n=0;
+  var cards=lista.querySelectorAll(".card");
+  for(var i=0;i<cards.length;i++){
+    var ok=!t||cards[i].getAttribute("data-busca").indexOf(t)>=0;
+    cards[i].style.display=ok?"":"none";
+    if(ok)n++;
+  }
+  var v=document.getElementById("nada");
+  if(!n&&!v){var d=document.createElement("div");d.id="nada";d.className="vazio";d.textContent="Nada encontrado com esse nome.";lista.appendChild(d);}
+  if(n&&v)v.remove();
+});
+</script>
+</body></html>`;
+}
+
+/* =======================================================================
+   PAINEL NO CELULAR  —  /app?k=<chave>
+   ======================================================================= */
+
+function renderPainel() {
+  return `<!DOCTYPE html>
+<html lang="pt-BR"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Comissão Fácil IA · Garimpo</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f6f6f6;color:#1d1d1f;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:15px;padding-bottom:24px}
+header{background:#fff;padding:14px 16px 0;position:sticky;top:0;z-index:9;box-shadow:0 1px 0 #eee}
+.topo{display:flex;align-items:center;gap:10px}
+h1{margin:0;font-size:18px;flex:1}
+h1 span{color:#ee4d2d}
+.tabs{display:flex;gap:6px;overflow-x:auto;padding:12px 0 0;scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
+.tab{flex:0 0 auto;padding:9px 13px;border:0;background:#f1f1f3;color:#1d1d1f;border-radius:999px;font-size:14px}
+.tab.on{background:#1d1d1f;color:#fff}
+main{padding:14px 16px 40px;display:grid;gap:12px}
+.card{background:#fff;border-radius:16px;padding:14px}
+.card h2{margin:0 0 10px;font-size:15px;display:flex;align-items:center;gap:8px}
+.card h3{margin:14px 0 6px;font-size:13px;color:#6b6b70;text-transform:uppercase;letter-spacing:.4px}
+.linha{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-top:1px solid #f1f1f3}
+.linha:first-of-type{border-top:0}
+.cresce{flex:1;min-width:0}
+.tit{font-weight:600;font-size:14px}
+.sub{color:#6b6b70;font-size:12px;margin-top:2px;line-height:1.4}
+label{display:block;font-size:12px;color:#6b6b70;margin:10px 0 4px}
+input,select,textarea{width:100%;padding:11px 12px;border:1px solid #e3e3e5;border-radius:10px;font-size:16px;font-family:inherit;background:#fafafa}
+textarea{min-height:90px}
+.dupla{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+button{font-family:inherit}
+.b{background:#ee4d2d;color:#fff;border:0;border-radius:10px;padding:12px 16px;font-size:15px;font-weight:600;width:100%;margin-top:12px}
+.b.sec{background:#f1f1f3;color:#1d1d1f}
+.b.linha2{width:auto;padding:8px 12px;font-size:13px;margin:0}
+.b.perigo{background:#fff1ee;color:#c3341a}
+.mini{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.tag{font-size:11px;padding:3px 8px;border-radius:999px;background:#f1f1f3;color:#6b6b70}
+.tag.ok{background:#e8f6ec;color:#1b7a3d}
+.tag.al{background:#fff6e5;color:#9a6400}
+.tag.no{background:#fff1ee;color:#c3341a}
+.chk{display:flex;gap:9px;align-items:flex-start;margin:10px 0}
+.chk input{width:22px;height:22px;flex:0 0 auto;margin-top:1px}
+.chk span{font-size:13px;line-height:1.4}
+.vazio{color:#6b6b70;font-size:13px;padding:6px 0}
+.aviso{background:#fff6e5;color:#7a5200;border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.45;margin-top:10px}
+.pausado{background:#fff1ee;color:#c3341a}
+pre{white-space:pre-wrap;word-break:break-word;background:#fafafa;border:1px solid #f1f1f3;border-radius:10px;padding:10px;font-size:13px;font-family:inherit;margin:6px 0 0}
+details{margin-top:8px}
+summary{font-size:13px;color:#ee4d2d;cursor:pointer}
+.carregando{text-align:center;color:#6b6b70;padding:40px 0}
+</style></head><body>
+<header>
+  <div class="topo">
+    <h1>Comissão Fácil <span>IA</span></h1>
+    <button id="btpausa" class="b linha2 sec">...</button>
+  </div>
+  <div class="tabs" id="tabs"></div>
+</header>
+<main id="app"><div class="carregando">Carregando...</div></main>
+<script>
+var VIEWS=[["inicio","Início"],["ofertas","Ofertas"],["campanhas","Campanhas"],["agenda","Calendário"],["comissoes","Comissões"],["conexoes","Conexões"],["ajustes","Ajustes"]];
+var CANAIS=[["telegram","Telegram"],["vitrine","Vitrine"],["instagram","Instagram"],["tiktok","TikTok"],["whatsapp","WhatsApp"]];
+var MANUAIS={instagram:1,tiktok:1,whatsapp:1};
+var view="inicio", S=null, editando=null, abrirForm=false;
+
+var K=new URLSearchParams(location.search).get("k")||"";
+try{ if(K) localStorage.setItem("garimpo_k",K); else K=localStorage.getItem("garimpo_k")||""; }catch(e){}
+
+function h(s){return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
+function el(id){return document.getElementById(id);}
+function money(n){return "R$ "+(Number(n)||0).toFixed(2).replace(".",",");}
+
+function api(rota,corpo){
+  var op={method:corpo?"POST":"GET",headers:{"x-garimpo-key":K,"content-type":"application/json"}};
+  if(corpo)op.body=JSON.stringify(corpo);
+  return fetch(rota+"?k="+encodeURIComponent(K),op).then(function(r){
+    if(r.status===403)throw new Error("Chave do painel inválida. Abra o link completo com ?k=");
+    return r.json();
+  });
+}
+function carregar(){
+  return api("/api/estado").then(function(d){
+    if(d.erro)throw new Error(d.erro);
+    S=d; pintar();
+  }).catch(function(e){
+    el("app").innerHTML='<div class="card"><h2>Não consegui carregar</h2><p class="sub">'+h(e.message)+'</p></div>';
+  });
+}
+
+/* ---------------- navegação ---------------- */
+function pintarTabs(){
+  var t=VIEWS.map(function(v){
+    var n=0;
+    if(v[0]==="inicio"&&S)n=S.tarefas.length;
+    return '<button class="tab'+(view===v[0]?" on":"")+'" data-v="'+v[0]+'">'+v[1]+(n?" ("+n+")":"")+'</button>';
+  }).join("");
+  el("tabs").innerHTML=t;
+  var bs=el("tabs").querySelectorAll(".tab");
+  for(var i=0;i<bs.length;i++)bs[i].onclick=function(){view=this.getAttribute("data-v");abrirForm=false;editando=null;pintar();window.scrollTo(0,0);};
+}
+function pintarPausa(){
+  var p=S&&S.config.pausa_total;
+  var b=el("btpausa");
+  b.textContent=p?"Retomar":"Pausar tudo";
+  b.className="b linha2 "+(p?"perigo":"sec");
+  b.onclick=function(){
+    api("/api/pausa",{valor:!p}).then(carregar);
+  };
+}
+function pintar(){
+  pintarTabs(); pintarPausa();
+  var f={inicio:vInicio,ofertas:vOfertas,campanhas:vCampanhas,agenda:vAgenda,comissoes:vComissoes,conexoes:vConexoes,ajustes:vAjustes}[view];
+  el("app").innerHTML=f();
+  if(f===vOfertas)ligarOfertas();
+  if(f===vCampanhas)ligarCampanhas();
+  if(f===vAgenda)ligarAgenda();
+  if(f===vComissoes)ligarComissoes();
+  if(f===vConexoes)ligarConexoes();
+  if(f===vAjustes)ligarAjustes();
+  if(f===vInicio)ligarInicio();
+}
+
+/* ---------------- início ---------------- */
+function vInicio(){
+  var o="";
+  if(S.config.pausa_total)o+='<div class="card pausado"><h2>Tudo pausado</h2><p class="sub">Nenhuma publicação sai até você retomar, ali em cima.</p></div>';
+  o+='<div class="card"><h2>Precisa de mim '+(S.tarefas.length?'<span class="tag no">'+S.tarefas.length+'</span>':'<span class="tag ok">0</span>')+'</h2>';
+  if(!S.tarefas.length)o+='<p class="vazio">Nada esperando por você agora.</p>';
+  else o+=S.tarefas.slice(0,12).map(function(t){
+    return '<div class="linha"><div class="cresce"><div class="tit">'+h(t.acao)+'</div><div class="sub">'+h(t.alvo)+'</div></div>'+
+      '<button class="b linha2 sec" data-ir="'+h(t.tela)+'">Abrir</button></div>';
+  }).join("");
+  o+='</div>';
+
+  var hoje=S.ofertas.filter(function(x){return x.status==="ativa";});
+  o+='<div class="card"><h2>Ofertas de hoje</h2>';
+  o+='<div class="sub">'+hoje.length+' ativas na vitrine · '+S.ofertas.filter(function(x){return (x.pendencias||[]).length;}).length+' com pendência</div>';
+  o+=hoje.slice(0,5).map(function(x){
+    return '<div class="linha"><div class="cresce"><div class="tit">'+h(x.nome)+'</div><div class="sub">'+h(x.preco)+' · '+x.cliques+' cliques</div></div></div>';
+  }).join("");
+  o+='<button class="b" data-ir="ofertas">Cadastrar nova oferta</button></div>';
+
+  var c=S.comissoes.mes, cl=S.cliques.por_canal, tot=0;
+  for(var kk in cl)tot+=cl[kk];
+  o+='<div class="card"><h2>Resultados</h2>';
+  o+='<div class="linha"><div class="cresce"><div class="tit">Cliques nos links</div><div class="sub">'+
+     (tot?Object.keys(cl).map(function(k){return nomeCanal(k)+": "+cl[k];}).join(" · "):"dado indisponível")+'</div></div></div>';
+  o+='<div class="linha"><div class="cresce"><div class="tit">Comissões (30 dias)</div><div class="sub">'+
+     (S.comissoes.pedidos?("estimada "+money(c.estimada)+" · aprovada "+money(c.aprovada)+" · paga "+money(c.paga)):
+      "dado indisponível — importe o CSV da loja em Comissões")+'</div></div></div>';
+  o+='<button class="b sec" data-ir="comissoes">Ver comissões</button></div>';
+  return o;
+}
+function ligarInicio(){
+  var bs=document.querySelectorAll("[data-ir]");
+  for(var i=0;i<bs.length;i++)bs[i].onclick=function(){view=this.getAttribute("data-ir");pintar();window.scrollTo(0,0);};
+}
+function nomeCanal(c){
+  for(var i=0;i<CANAIS.length;i++)if(CANAIS[i][0]===c)return CANAIS[i][1];
+  return c;
+}
+
+/* ---------------- ofertas ---------------- */
+function vOfertas(){
+  var o="";
+  if(abrirForm||editando)o+=formOferta();
+  else o+='<button class="b" id="nova">+ Nova oferta</button>';
+  o+='<div class="card"><h2>Minhas ofertas ('+S.ofertas.length+')</h2>';
+  if(!S.ofertas.length)o+='<p class="vazio">Nenhuma oferta ainda. Cadastre a primeira com o link que você gerou no painel da loja.</p>';
+  o+=S.ofertas.map(function(x){
+    var p=(x.pendencias||[]);
+    return '<div class="linha"><div class="cresce"><div class="tit">'+h(x.nome)+'</div>'+
+      '<div class="sub">'+h(x.preco)+' · '+h(lojaNome(x.loja))+' · '+x.cliques+' cliques · '+h(x.status)+'</div>'+
+      (p.length?'<div class="mini"><span class="tag no">falta: '+h(p.join(", "))+'</span></div>':'<div class="mini"><span class="tag ok">pronta</span></div>')+
+      '</div><div><button class="b linha2 sec" data-ed="'+h(x.id)+'">Editar</button>'+
+      '<button class="b linha2" data-camp="'+h(x.id)+'" style="margin-top:6px">Campanha</button></div></div>';
+  }).join("");
+  o+='</div>';
+  return o;
+}
+function lojaNome(l){
+  return {shopee:"Shopee",mercadolivre:"Mercado Livre",tiktokshop:"TikTok Shop",outra:"Outra loja"}[l]||l||"—";
+}
+function formOferta(){
+  var x=editando||{detalhes:{},loja:"shopee",status:"ativa"};
+  var cats=S.categorias.map(function(c){return '<option value="'+h(c.slug)+'"'+(x.categoria===c.slug?" selected":"")+'>'+h(c.nome)+'</option>';}).join("");
+  var campos=(S.campos_categoria[x.categoria]||[]).map(function(d){
+    var v=(x.detalhes||{})[d.k]||"";
+    return '<label>'+h(d.r)+'</label><input data-det="'+h(d.k)+'" value="'+h(v)+'">';
+  }).join("");
+  var o='<div class="card"><h2>'+(editando?"Editar oferta":"Nova oferta")+'</h2>';
+  o+='<label>Nome fácil de localizar na vitrine (o mesmo que você vai falar no vídeo)</label><input id="f_nome" value="'+h(x.nome||"")+'" placeholder="Organizador de Pia">';
+  o+='<label>Loja</label><select id="f_loja">'+["shopee","mercadolivre","tiktokshop","outra"].map(function(l){return '<option value="'+l+'"'+(x.loja===l?" selected":"")+'>'+lojaNome(l)+'</option>';}).join("")+'</select>';
+  o+='<label>Link de afiliada (cole exatamente como saiu do painel oficial)</label><input id="f_link" value="'+h(x.link||"")+'" placeholder="https://...">';
+  o+='<div class="chk"><input type="checkbox" id="f_conf"'+(x.link_confirmado?" checked":"")+'><span>Confirmo que gerei este link na minha conta de afiliada, no painel oficial da loja.</span></div>';
+  o+='<div class="dupla"><div><label>Preço conferido</label><input id="f_preco" value="'+h(x.preco||"")+'" placeholder="39,90"></div>'+
+     '<div><label>Categoria</label><select id="f_cat"><option value="">—</option>'+cats+'</select></div></div>';
+  o+='<div class="dupla"><div><label>Preço de referência (só se der para verificar)</label><input id="f_ref" value="'+h(x.preco_ref||"")+'" placeholder="59,90"></div>'+
+     '<div><label>Onde você viu esse preço</label><input id="f_reffonte" value="'+h(x.preco_ref_fonte||"")+'" placeholder="página do produto, 29/11"></div></div>';
+  o+='<div class="aviso">Sem preço de referência e sem a fonte, nenhuma peça anuncia desconto — só o preço conferido.</div>';
+  o+='<label>Foto (endereço da imagem)</label><input id="f_img" value="'+h(x.imagem||"")+'" placeholder="https://...jpg">';
+  o+='<label>Problema do dia a dia que ele resolve</label><input id="f_prob" value="'+h(x.problema||"")+'" placeholder="A pia vive cheia de esponja e detergente espalhados">';
+  o+='<label>Benefício que a pessoa consegue observar</label><input id="f_ben" value="'+h(x.beneficio||"")+'" placeholder="Seca a esponja e libera a bancada">';
+  if(campos)o+='<h3>Detalhes desta categoria (use só o que está no anúncio)</h3>'+campos;
+  o+='<div class="dupla"><div><label>Conferido em</label><input type="datetime-local" id="f_quando" value="'+h(x.consultado_em_input||S.agora)+'"></div>'+
+     '<div><label>Validade do preço (opcional)</label><input type="datetime-local" id="f_val" value="'+h(x.validade_input||"")+'"></div></div>';
+  o+='<button class="b" id="f_salvar">Salvar oferta</button>';
+  o+='<button class="b sec" id="f_cancelar">Cancelar</button>';
+  if(editando)o+='<button class="b perigo" id="f_apagar">Apagar oferta</button>';
+  o+='</div>';
+  return o;
+}
+function ligarOfertas(){
+  if(el("nova"))el("nova").onclick=function(){abrirForm=true;editando=null;pintar();};
+  if(el("f_cancelar"))el("f_cancelar").onclick=function(){abrirForm=false;editando=null;pintar();};
+  if(el("f_cat"))el("f_cat").onchange=function(){
+    editando=coletarOferta();editando.categoria=this.value;abrirForm=true;pintar();
+  };
+  if(el("f_salvar"))el("f_salvar").onclick=function(){
+    var o=coletarOferta();
+    if(!o.nome){alert("Dê um nome para a oferta.");return;}
+    this.disabled=true;this.textContent="Salvando...";
+    api("/api/oferta",{oferta:o}).then(function(r){
+      if(r.aviso)alert(r.aviso);
+      abrirForm=false;editando=null;return carregar();
+    });
+  };
+  if(el("f_apagar"))el("f_apagar").onclick=function(){
+    if(!confirm("Apagar esta oferta e as campanhas dela?"))return;
+    api("/api/oferta/apagar",{id:editando.id}).then(function(){abrirForm=false;editando=null;return carregar();});
+  };
+  var eds=document.querySelectorAll("[data-ed]");
+  for(var i=0;i<eds.length;i++)eds[i].onclick=function(){
+    var id=this.getAttribute("data-ed");
+    editando=S.ofertas.filter(function(x){return x.id===id;})[0];
+    if(editando){
+      editando.consultado_em_input=paraInput(editando.consultado_em);
+      editando.validade_input=editando.validade?paraInput(editando.validade):"";
+    }
+    abrirForm=true;pintar();window.scrollTo(0,0);
+  };
+  var cps=document.querySelectorAll("[data-camp]");
+  for(var j=0;j<cps.length;j++)cps[j].onclick=function(){
+    var id=this.getAttribute("data-camp");
+    var of=S.ofertas.filter(function(x){return x.id===id;})[0];
+    api("/api/campanha/criar",{oferta_id:id,canais:canaisDaOferta(of)}).then(function(){
+      view="campanhas";return carregar();
+    });
+  };
+}
+/* canais ligados nos Ajustes que aceitam a categoria desta oferta;
+   na tela de Campanhas você marca e desmarca canal por canal */
+function canaisDaOferta(of){
+  var lista=[];
+  for(var i=0;i<CANAIS.length;i++){
+    var k=CANAIS[i][0], c=S.config.canais[k]||{};
+    if(!c.ativo)continue;
+    var cats=c.categorias||[];
+    if(cats.length&&of&&of.categoria&&cats.indexOf(of.categoria)<0)continue;
+    lista.push(k);
+  }
+  return lista.length?lista:["telegram","vitrine"];
+}
+function paraInput(ms){
+  var d=new Date(ms-0+(-4)*3600000);
+  return d.toISOString().slice(0,16);
+}
+function coletarOferta(){
+  var det={};
+  var ds=document.querySelectorAll("[data-det]");
+  for(var i=0;i<ds.length;i++)det[ds[i].getAttribute("data-det")]=ds[i].value.trim();
+  return {
+    id:editando?editando.id:"",
+    nome:el("f_nome").value.trim(), loja:el("f_loja").value,
+    link:el("f_link").value.trim(), link_confirmado:el("f_conf").checked,
+    preco:el("f_preco").value.trim(), categoria:el("f_cat").value,
+    preco_ref:el("f_ref").value.trim(), preco_ref_fonte:el("f_reffonte").value.trim(),
+    imagem:el("f_img").value.trim(), problema:el("f_prob").value.trim(),
+    beneficio:el("f_ben").value.trim(), detalhes:det,
+    consultado_em:el("f_quando").value, validade:el("f_val").value,
+    status:editando?editando.status:"ativa"
+  };
+}
+
+/* ---------------- campanhas ---------------- */
+function vCampanhas(){
+  if(!S.campanhas.length)return '<div class="card"><h2>Campanhas</h2><p class="vazio">Nenhuma campanha ainda. Em Ofertas, toque em “Campanha” para o robô de criação montar as peças.</p></div>';
+  return S.campanhas.map(function(c){
+    var st={rascunho:"al",aprovada:"ok",publicada:"ok",descartada:"no"}[c.status]||"";
+    var o='<div class="card"><h2>'+h(c.nome)+' <span class="tag '+st+'">'+h(c.status)+'</span></h2>';
+    if((c.pendencias||[]).length)o+='<div class="aviso">Falta antes de publicar: '+h(c.pendencias.join("; "))+'</div>';
+
+    o+='<h3>Canais</h3><div>';
+    o+=CANAIS.map(function(ca){
+      var marcado=c.canais.indexOf(ca[0])>=0;
+      var r=(c.resultados||{})[ca[0]];
+      var info="";
+      if(r&&r.status==="publicado")info=' <span class="tag ok">publicado '+h(r.por?"por você":"")+'</span>';
+      else if(r&&r.status==="aguardando_voce")info=' <span class="tag al">esperando você</span>';
+      else if(r&&r.status==="falhou")info=' <span class="tag no">falhou: '+h(r.erro||"")+'</span>';
+      return '<div class="chk"><input type="checkbox" data-can="'+c.id+'|'+ca[0]+'"'+(marcado?" checked":"")+'><span>'+ca[1]+info+'</span></div>';
+    }).join("");
+    o+='</div>';
+
+    o+='<h3>Telegram</h3><pre>'+h(c.pecas.telegram.texto)+'</pre><button class="b linha2 sec" data-cp="tg|'+c.id+'" style="margin-top:6px">Copiar texto</button>';
+
+    o+='<details><summary>Roteiro do TikTok e as cenas para filmar</summary>';
+    o+='<pre>'+h(c.pecas.tiktok.legendas.join("\\n")+"\\n\\n"+c.pecas.tiktok.cenas.join("\\n")+"\\n\\n"+c.pecas.tiktok.chamada+"\\n"+c.pecas.tiktok.hashtags)+'</pre>';
+    o+='<button class="b linha2 sec" data-cp="tt|'+c.id+'" style="margin-top:6px">Copiar roteiro</button></details>';
+
+    o+='<details><summary>Instagram: Reels, Stories e carrossel</summary>';
+    o+='<pre>'+h("REELS\\n"+c.pecas.instagram.reels.roteiro.join("\\n")+"\\n\\nCENAS\\n"+c.pecas.instagram.reels.cenas.join("\\n")+"\\n\\nSTORIES\\n"+c.pecas.instagram.stories.join("\\n")+"\\n\\nCARROSSEL\\n"+c.pecas.instagram.carrossel.join("\\n")+"\\n\\nLEGENDA\\n"+c.pecas.instagram.legenda)+'</pre>';
+    o+='<button class="b linha2 sec" data-cp="ig|'+c.id+'" style="margin-top:6px">Copiar legenda</button></details>';
+
+    o+='<details><summary>WhatsApp e vitrine</summary><pre>'+h(c.pecas.whatsapp.texto+"\\n\\nVITRINE: "+c.pecas.vitrine.texto)+'</pre>'+
+       '<button class="b linha2 sec" data-cp="wa|'+c.id+'" style="margin-top:6px">Copiar WhatsApp</button></details>';
+
+    if(c.status==="rascunho"||c.status==="aprovada"){
+      o+='<h3>Publicar</h3>';
+      o+='<label>Quando (hora de '+h(S.fuso)+')</label><input type="datetime-local" data-qd="'+c.id+'" value="'+h(S.agora)+'">';
+      o+='<button class="b" data-ap="'+c.id+'">Aprovar campanha</button>';
+      o+='<button class="b sec" data-tgap="'+c.id+'">Pedir aprovação no meu Telegram</button>';
+      o+='<button class="b perigo" data-ds="'+c.id+'">Descartar</button>';
+    }
+    var manuais=c.canais.filter(function(x){return MANUAIS[x];});
+    if(manuais.length&&c.status!=="descartada"){
+      o+='<h3>Conclusão manual</h3><p class="sub">Essas redes exigem que você finalize no app delas. A peça está pronta acima.</p>';
+      o+=manuais.map(function(x){
+        var r=(c.resultados||{})[x];
+        if(r&&r.status==="publicado")return '<div class="linha"><div class="cresce"><div class="tit">'+nomeCanal(x)+'</div><div class="sub">já marcado como publicado</div></div></div>';
+        return '<div class="linha"><div class="cresce"><div class="tit">'+nomeCanal(x)+'</div><div class="sub">'+(r&&r.link?'<a href="'+h(r.link)+'" target="_blank">link para usar na postagem</a>':"aprove primeiro para gerar o link")+'</div></div>'+
+          '<button class="b linha2 sec" data-ok="'+c.id+'|'+x+'">Concluir publicação</button></div>';
+      }).join("");
+    }
+    o+='</div>';
+    return o;
+  }).join("");
+}
+function ligarCampanhas(){
+  var cps=document.querySelectorAll("[data-cp]");
+  for(var i=0;i<cps.length;i++)cps[i].onclick=function(){
+    var p=this.getAttribute("data-cp").split("|"), c=acharCamp(p[1]), t="";
+    if(p[0]==="tg")t=c.pecas.telegram.texto;
+    if(p[0]==="tt")t=c.pecas.tiktok.legendas.join("\\n")+"\\n\\n"+c.pecas.tiktok.cenas.join("\\n")+"\\n\\n"+c.pecas.tiktok.chamada+"\\n"+c.pecas.tiktok.hashtags;
+    if(p[0]==="ig")t=c.pecas.instagram.legenda;
+    if(p[0]==="wa")t=c.pecas.whatsapp.texto;
+    copiar(t,this);
+  };
+  var aps=document.querySelectorAll("[data-ap]");
+  for(var j=0;j<aps.length;j++)aps[j].onclick=function(){
+    var id=this.getAttribute("data-ap");
+    var q=document.querySelector('[data-qd="'+id+'"]');
+    this.disabled=true;this.textContent="Aprovando...";
+    api("/api/campanha/acao",{id:id,acao:"aprovar",quando:q?q.value:""}).then(function(r){
+      if(r.ok===false){alert("Antes de aprovar, resolva: "+(r.pendencias||[]).join("; "));}
+      return carregar();
+    });
+  };
+  var ds=document.querySelectorAll("[data-ds]");
+  for(var k=0;k<ds.length;k++)ds[k].onclick=function(){
+    if(!confirm("Descartar esta campanha?"))return;
+    api("/api/campanha/acao",{id:this.getAttribute("data-ds"),acao:"descartar"}).then(carregar);
+  };
+  var tgs=document.querySelectorAll("[data-tgap]");
+  for(var m=0;m<tgs.length;m++)tgs[m].onclick=function(){
+    this.textContent="Enviado ao Telegram";
+    api("/api/campanha/acao",{id:this.getAttribute("data-tgap"),acao:"pedir_aprovacao_telegram"});
+  };
+  var oks=document.querySelectorAll("[data-ok]");
+  for(var n=0;n<oks.length;n++)oks[n].onclick=function(){
+    var p=this.getAttribute("data-ok").split("|");
+    api("/api/campanha/acao",{id:p[0],acao:"concluir_manual",canal:p[1]}).then(carregar);
+  };
+  var cans=document.querySelectorAll("[data-can]");
+  for(var q2=0;q2<cans.length;q2++)cans[q2].onchange=function(){
+    var p=this.getAttribute("data-can").split("|"), c=acharCamp(p[0]);
+    var lista=c.canais.slice(), i2=lista.indexOf(p[1]);
+    if(this.checked&&i2<0)lista.push(p[1]);
+    if(!this.checked&&i2>=0)lista.splice(i2,1);
+    api("/api/campanha/salvar",{id:c.id,canais:lista}).then(carregar);
+  };
+}
+function acharCamp(id){
+  return S.campanhas.filter(function(x){return x.id===id;})[0];
+}
+function copiar(t,bt){
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(t).then(function(){
+      var v=bt.textContent;bt.textContent="Copiado!";setTimeout(function(){bt.textContent=v;},1500);
+    }).catch(function(){alert("Selecione o texto e copie na mão.");});
+  }else alert("Selecione o texto e copie na mão.");
+}
+
+/* ---------------- calendário / fila ---------------- */
+function vAgenda(){
+  var o='<div class="card"><h2>Calendário · hora de '+h(S.fuso)+'</h2>';
+  if(!S.fila.length)o+='<p class="vazio">Nada na fila. Aprove uma campanha para ela entrar aqui.</p>';
+  o+=S.fila.map(function(f){
+    var c=acharCamp(f.campanha_id);
+    var tag=f.status==="revisar"?'<span class="tag no">pausado para revisão</span>':'<span class="tag al">na fila</span>';
+    return '<div class="linha"><div class="cresce"><div class="tit">'+h(quandoTexto(f.quando))+' · '+nomeCanal(f.canal)+'</div>'+
+      '<div class="sub">'+h(c?c.nome:"campanha apagada")+(f.erro?" — "+h(f.erro):"")+'</div><div class="mini">'+tag+'</div></div>'+
+      '<button class="b linha2 perigo" data-rm="'+h(f.id)+'">Tirar</button></div>';
+  }).join("");
+  o+='<button class="b" id="processar">Publicar o que já venceu agora</button>';
+  o+='<div class="aviso">Com o Cron Trigger ligado na Cloudflare, a fila anda a cada 5 minutos mesmo com o app fechado. Sem ele, ela anda quando alguém abre a vitrine ou o painel.</div></div>';
+
+  o+='<div class="card"><h2>Registro</h2>';
+  o+=(S.log.length?S.log.map(function(l){
+    return '<div class="linha"><div class="cresce"><div class="tit">'+h(quandoTexto(l.em))+' · '+h(l.tipo)+'</div><div class="sub">'+h(l.texto)+'</div></div></div>';
+  }).join(""):'<p class="vazio">Sem registros ainda.</p>');
+  o+='</div>';
+  return o;
+}
+function quandoTexto(ms){
+  var d=new Date(ms-0+(-4)*3600000).toISOString();
+  return d.slice(8,10)+"/"+d.slice(5,7)+" "+d.slice(11,16);
+}
+function ligarAgenda(){
+  if(el("processar"))el("processar").onclick=function(){
+    this.disabled=true;this.textContent="Publicando...";
+    api("/api/fila/processar").then(function(r){
+      alert(r.feito?("Publicado: "+r.feito):("Nada publicado agora"+(r.motivo?" ("+r.motivo+")":"")));
+      return carregar();
+    });
+  };
+  var rs=document.querySelectorAll("[data-rm]");
+  for(var i=0;i<rs.length;i++)rs[i].onclick=function(){
+    api("/api/fila/remover",{id:this.getAttribute("data-rm")}).then(carregar);
+  };
+}
+
+/* ---------------- comissões ---------------- */
+function vComissoes(){
+  var t=S.comissoes.total, cl=S.cliques.por_canal, cc=S.cliques.por_categoria;
+  var o='<div class="card"><h2>Comissões</h2>';
+  if(!S.comissoes.pedidos)o+='<p class="vazio">Nenhum relatório importado. As lojas só liberam comissão pelo painel oficial — baixe o CSV lá e cole abaixo.</p>';
+  else{
+    o+='<div class="linha"><div class="cresce"><div class="tit">Estimada</div><div class="sub">ainda não aprovada pela loja</div></div><div class="tit">'+money(t.estimada)+'</div></div>';
+    o+='<div class="linha"><div class="cresce"><div class="tit">Aprovada</div><div class="sub">confirmada, a receber</div></div><div class="tit">'+money(t.aprovada)+'</div></div>';
+    o+='<div class="linha"><div class="cresce"><div class="tit">Paga</div><div class="sub">já caiu</div></div><div class="tit">'+money(t.paga)+'</div></div>';
+    if(t.cancelada)o+='<div class="linha"><div class="cresce"><div class="tit">Cancelada</div></div><div class="tit">'+money(t.cancelada)+'</div></div>';
+    o+='<div class="sub" style="margin-top:8px">'+S.comissoes.pedidos+' pedidos importados · pedidos repetidos são ignorados automaticamente</div>';
+  }
+  o+='</div>';
+
+  o+='<div class="card"><h2>Importar relatório (CSV)</h2>';
+  o+='<label>Loja</label><select id="c_loja"><option value="shopee">Shopee</option><option value="mercadolivre">Mercado Livre</option><option value="tiktokshop">TikTok Shop</option></select>';
+  o+='<label>Cole aqui o conteúdo do CSV, com o cabeçalho original</label><textarea id="c_csv" placeholder="pedido;status;comissao;data"></textarea>';
+  o+='<button class="b" id="c_imp">Importar</button>';
+  o+='<div class="aviso">Preciso achar a coluna do número do pedido para não contar a mesma venda duas vezes. Não mude o cabeçalho do arquivo.</div></div>';
+
+  o+='<div class="card"><h2>Cliques</h2>';
+  o+='<h3>Por canal</h3>'+(Object.keys(cl).length?Object.keys(cl).map(function(k){
+      return '<div class="linha"><div class="cresce"><div class="tit">'+nomeCanal(k)+'</div></div><div class="tit">'+cl[k]+'</div></div>';}).join(""):'<p class="vazio">dado indisponível</p>');
+  o+='<h3>Por categoria</h3>'+(Object.keys(cc).length?Object.keys(cc).map(function(k){
+      var n=S.categorias.filter(function(x){return x.slug===k;})[0];
+      return '<div class="linha"><div class="cresce"><div class="tit">'+h(n?n.nome:k)+'</div></div><div class="tit">'+cc[k]+'</div></div>';}).join(""):'<p class="vazio">dado indisponível</p>');
+  o+='<div class="aviso">As lojas não dizem qual postagem gerou cada venda. O que dá para saber com certeza é o clique por canal, contado pelo nosso próprio redirecionador.</div></div>';
+  return o;
+}
+function ligarComissoes(){
+  if(el("c_imp"))el("c_imp").onclick=function(){
+    var txt=el("c_csv").value.trim();
+    if(!txt){alert("Cole o conteúdo do CSV.");return;}
+    this.disabled=true;this.textContent="Importando...";
+    api("/api/csv",{loja:el("c_loja").value,texto:txt}).then(function(r){
+      alert(r.aviso?r.aviso:("Lidos: "+r.lidos+"\\nNovos: "+r.novos+"\\nRepetidos ignorados: "+r.repetidos));
+      return carregar();
+    });
+  };
+}
+
+/* ---------------- conexões ---------------- */
+var LEG={ok:["funciona","ok"],manual:["você conclui","al"],credencial:["exige credencial/aprovação","no"],
+         csv:["só por CSV","al"],parcial:["parcial","al"],testar:["precisa testar","al"],
+         indisponivel:["indisponível","no"],na:["não se aplica",""]};
+var FUNCS=[["consulta","Consulta de produtos"],["links","Geração de links"],["materiais","Materiais"],
+           ["publicar","Publicação"],["agendar","Agendamento"],["metricas","Métricas"]];
+function vConexoes(){
+  var o='<div class="card"><h2>Central de conexões</h2><p class="sub">Cada conta só aparece como conectada depois de validada. Abaixo, o que de fato está liberado hoje.</p></div>';
+  o+=S.conexoes.map(function(c){
+    var x='<div class="card"><h2>'+h(c.nome)+' <span class="tag '+(c.estado==="conectado"?"ok":"al")+'">'+h(c.estado)+'</span></h2>';
+    x+='<div class="sub">'+h(c.via)+'</div>';
+    x+=FUNCS.map(function(f){
+      var v=c.funcoes[f[0]]||"na", l=LEG[v]||[v,""];
+      if(v==="na")return "";
+      return '<div class="linha"><div class="cresce"><div class="tit">'+f[1]+'</div></div><span class="tag '+l[1]+'">'+l[0]+'</span></div>';
+    }).join("");
+    x+='<div class="aviso">'+h(c.obs)+'</div>';
+    if(c.id==="telegram")x+='<button class="b sec" id="testar">Testar conexão agora</button>';
+    x+='</div>';
+    return x;
+  }).join("");
+  o+='<div class="card"><h2>Vitrine e link da bio</h2>';
+  o+='<div class="sub">Endereço da vitrine:</div><pre>'+h(S.origem)+'</pre>';
+  o+=S.categorias.map(function(c){return '<div class="sub">'+h(c.nome)+': '+h(S.origem)+'/c/'+h(c.slug)+'</div>';}).join("");
+  o+='<button class="b sec" id="cp_bio">Copiar link de Artigos cristãos</button></div>';
+  return o;
+}
+function ligarConexoes(){
+  if(el("testar"))el("testar").onclick=function(){
+    var b=this;b.disabled=true;b.textContent="Testando...";
+    api("/api/testar-telegram",{}).then(function(r){
+      alert(r.ok?("Mensagem de teste enviada no seu Telegram.\\nCanal: "+r.canal):("Não deu: "+(r.erro||"sem resposta")));
+      return carregar();
+    });
+  };
+  if(el("cp_bio"))el("cp_bio").onclick=function(){copiar(S.origem+"/c/artigos-cristaos",this);};
+}
+
+/* ---------------- ajustes ---------------- */
+function vAjustes(){
+  var cfg=S.config;
+  var o='<div class="card"><h2>Como as publicações saem</h2>';
+  o+='<label>Modo</label><select id="a_modo"><option value="aprovar"'+(cfg.modo==="aprovar"?" selected":"")+'>Aprovar antes de publicar</option>'+
+     '<option value="auto"'+(cfg.modo==="auto"?" selected":"")+'>Piloto automático (onde eu liberar abaixo)</option></select>';
+  o+='<div class="chk"><input type="checkbox" id="a_resumo"'+(cfg.resumo_diario.ativo?" checked":"")+'><span>Mandar o resumo diário no meu Telegram privado</span></div>';
+  o+='<label>Hora do resumo</label><input type="time" id="a_hora" value="'+h(cfg.resumo_diario.hora||"20:00")+'">';
+  o+='</div>';
+
+  o+='<div class="card"><h2>Canal por canal</h2>';
+  o+=CANAIS.map(function(ca){
+    var c=cfg.canais[ca[0]]||{};
+    var x='<h3>'+ca[1]+(MANUAIS[ca[0]]?" (você conclui no app)":"")+'</h3>';
+    x+='<div class="chk"><input type="checkbox" data-cf="'+ca[0]+'|ativo"'+(c.ativo?" checked":"")+'><span>Canal ligado</span></div>';
+    x+='<div class="chk"><input type="checkbox" data-cf="'+ca[0]+'|autopiloto"'+(c.autopiloto?" checked":"")+'><span>Piloto automático neste canal</span></div>';
+    x+='<div class="dupla"><div><label>Máximo por dia</label><input type="number" min="0" max="50" data-cf="'+ca[0]+'|limite_dia" value="'+h(c.limite_dia||0)+'"></div>'+
+       '<div><label>Horários (separados por vírgula)</label><input data-cf="'+ca[0]+'|horarios" value="'+h((c.horarios||[]).join(", "))+'"></div></div>';
+    x+='<label>Categorias liberadas aqui (vazio = todas)</label>';
+    x+=S.categorias.map(function(k){
+      var on=(c.categorias||[]).indexOf(k.slug)>=0;
+      return '<div class="chk"><input type="checkbox" data-cat="'+ca[0]+'|'+k.slug+'"'+(on?" checked":"")+'><span>'+h(k.nome)+'</span></div>';
+    }).join("");
+    return x;
+  }).join("");
+  o+='<button class="b" id="a_salvar">Salvar ajustes</button></div>';
+
+  o+='<div class="card"><h2>Categorias da vitrine</h2>';
+  o+=S.categorias.map(function(c){
+    return '<div class="linha"><div class="cresce"><div class="tit">'+h(c.nome)+'</div><div class="sub">/c/'+h(c.slug)+'</div></div>'+
+      '<button class="b linha2 sec" data-ct="'+h(c.slug)+'|'+(c.ativa?"0":"1")+'">'+(c.ativa?"Pausar":"Ativar")+'</button></div>';
+  }).join("");
+  o+='<label>Nova categoria</label><input id="a_novacat" placeholder="Ferramentas">';
+  o+='<button class="b sec" id="a_addcat">Acrescentar categoria</button></div>';
+
+  o+='<div class="card"><h2>Mídia paga</h2>';
+  o+='<p class="sub">Começa desligada. Para ligar, preencha tudo: eu não gasto nada sem a sua aprovação.</p>';
+  var m=cfg.midia_paga||{};
+  o+='<div class="dupla"><div><label>Canal</label><input id="m_canal" value="'+h(m.canal||"")+'"></div><div><label>Público</label><input id="m_publico" value="'+h(m.publico||"")+'"></div></div>';
+  o+='<label>Criativo</label><input id="m_criativo" value="'+h(m.criativo||"")+'">';
+  o+='<div class="dupla"><div><label>Orçamento máximo (R$)</label><input type="number" id="m_orc" value="'+h(m.orcamento||0)+'"></div>'+
+     '<div><label>Data de encerramento</label><input type="date" id="m_fim" value="'+h(m.encerra||"")+'"></div></div>';
+  o+='<div class="chk"><input type="checkbox" id="m_ativa"'+(m.ativa?" checked":"")+'><span>Aprovo esta campanha paga com os dados acima</span></div>';
+  o+='<button class="b sec" id="m_salvar">Salvar mídia paga</button></div>';
+
+  o+='<div class="card"><h2>Técnico</h2>';
+  o+='<div class="sub">Se o bot parar de responder, reconecte o webhook:</div><pre>'+h(S.origem)+'/setup?key=SUA_CHAVE</pre>';
+  o+='<div class="sub">Cron Trigger recomendado na Cloudflare: a cada 5 minutos.</div></div>';
+  return o;
+}
+function ligarAjustes(){
+  if(el("a_salvar"))el("a_salvar").onclick=function(){
+    var canais={};
+    var cs=document.querySelectorAll("[data-cf]");
+    for(var i=0;i<cs.length;i++){
+      var p=cs[i].getAttribute("data-cf").split("|");
+      canais[p[0]]=canais[p[0]]||{};
+      if(p[1]==="ativo"||p[1]==="autopiloto")canais[p[0]][p[1]]=cs[i].checked;
+      else if(p[1]==="limite_dia")canais[p[0]][p[1]]=Number(cs[i].value)||0;
+      else if(p[1]==="horarios")canais[p[0]][p[1]]=cs[i].value.split(",").map(function(s){return s.trim();}).filter(Boolean);
+    }
+    var ks=document.querySelectorAll("[data-cat]");
+    for(var j=0;j<ks.length;j++){
+      var q=ks[j].getAttribute("data-cat").split("|");
+      canais[q[0]]=canais[q[0]]||{};
+      canais[q[0]].categorias=canais[q[0]].categorias||[];
+      if(ks[j].checked)canais[q[0]].categorias.push(q[1]);
+    }
+    for(var k2 in canais)if(!canais[k2].categorias)canais[k2].categorias=[];
+    this.disabled=true;this.textContent="Salvando...";
+    api("/api/config",{config:{modo:el("a_modo").value,canais:canais,
+      resumo_diario:{ativo:el("a_resumo").checked,hora:el("a_hora").value}}}).then(carregar);
+  };
+  if(el("a_addcat"))el("a_addcat").onclick=function(){
+    var n=el("a_novacat").value.trim();
+    if(!n)return;
+    api("/api/categoria",{categoria:{nome:n,ativa:true}}).then(carregar);
+  };
+  var cts=document.querySelectorAll("[data-ct]");
+  for(var i2=0;i2<cts.length;i2++)cts[i2].onclick=function(){
+    var p=this.getAttribute("data-ct").split("|");
+    api("/api/categoria",{categoria:{slug:p[0],ativa:p[1]==="1"}}).then(carregar);
+  };
+  if(el("m_salvar"))el("m_salvar").onclick=function(){
+    var ativa=el("m_ativa").checked;
+    var d={canal:el("m_canal").value.trim(),publico:el("m_publico").value.trim(),
+           criativo:el("m_criativo").value.trim(),orcamento:Number(el("m_orc").value)||0,
+           encerra:el("m_fim").value};
+    if(ativa&&(!d.canal||!d.publico||!d.criativo||!d.orcamento||!d.encerra)){
+      alert("Para ligar a mídia paga, preencha canal, público, criativo, orçamento e data de encerramento.");return;
+    }
+    d.ativa=ativa; d.aprovado_em=ativa?Date.now():0;
+    api("/api/config",{config:{midia_paga:d}}).then(carregar);
+  };
+}
+
+carregar();
+</script>
+</body></html>`;
+}
