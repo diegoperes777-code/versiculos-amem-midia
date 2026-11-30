@@ -1,5 +1,5 @@
 /* =======================================================================
-   GARIMPO · COMISSÃO FÁCIL IA  —  v2
+   GARIMPO  —  v2
    Vitrine + bot do Telegram + central de vendas de afiliada
 
    COLE ESTE ARQUIVO INTEIRO NO WORKER "garimpo" E CLIQUE EM DEPLOY.
@@ -134,7 +134,7 @@ function trabalhador() {
 
 function manifesto() {
   return Response.json({
-    name: "Comissão Fácil IA · Garimpo",
+    name: "Garimpo",
     short_name: "Garimpo",
     description: "Central de vendas de afiliada: ofertas, campanhas, vitrine e comissões.",
     start_url: "/app",
@@ -1214,7 +1214,7 @@ async function handleTelegram(request, env, ctx) {
   }
 
   await resp([
-    "*Garimpo · Comissão Fácil IA*",
+    "*Garimpo*",
     "",
     "`/add Nome | Preço | Link | Imagem` — publica no canal e na vitrine",
     "`/listar` · `/remover <id>`",
@@ -1714,7 +1714,7 @@ function renderPainel() {
 <html lang="pt-BR"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Comissão Fácil IA · Garimpo</title>
+<title>Garimpo</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <meta name="theme-color" content="#ee4d2d">
 <meta name="mobile-web-app-capable" content="yes">
@@ -1767,7 +1767,7 @@ summary{font-size:13px;color:#ee4d2d;cursor:pointer}
 </style></head><body>
 <header>
   <div class="topo">
-    <h1>Comissão Fácil <span>IA</span></h1>
+    <h1>Garimpo</h1>
     <button id="btpausa" class="b linha2 sec">...</button>
   </div>
   <div class="tabs" id="tabs"></div>

@@ -1,6 +1,6 @@
-# Garimpo · Comissão Fácil IA
+# Garimpo
 
-Código do Worker que roda em `garimpo.diegoperes777.workers.dev`.
+Código do Worker do Garimpo, que roda em `garimpo.diegoperes777.workers.dev`.
 
 ## O que tem aqui
 
