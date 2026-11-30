@@ -29,3 +29,9 @@ Elas **não** ficam neste repositório, que é público. Ficam na Cloudflare, em
 
 `/add Nome | Preço | Link | Imagem` · `/listar` · `/remover <id>` ·
 `/pausar` · `/retomar` · `/fila` · `/resumo`
+
+## Como é publicado
+
+O Worker `garimpo` está ligado a este repositório pelas Compilações da
+Cloudflare: diretório raiz `garimpo`, branch `main`, comando de implantação
+`npx wrangler deploy`. Cada commit aqui publica sozinho.
