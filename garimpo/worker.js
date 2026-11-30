@@ -2352,10 +2352,14 @@ function renderPainel() {
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#f6f6f6;color:#1d1d1f;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:15px;padding-bottom:24px}
-header{background:#fff;padding:14px 16px 0;position:sticky;top:0;z-index:9;box-shadow:0 1px 0 #eee}
-.topo{display:flex;align-items:center;gap:10px}
-h1{margin:0;font-size:18px;flex:1}
+header{background:#fff;padding:18px 16px 0;position:sticky;top:0;z-index:9;box-shadow:0 1px 0 #eee}
+.perfil{display:flex;align-items:center;gap:12px}
+.perfil img{width:52px;height:52px;border-radius:15px;flex:0 0 auto}
+h1{margin:0;font-size:21px;letter-spacing:-.3px}
 h1 span{color:#ee4d2d}
+.bio{margin:2px 0 0;color:#6b6b70;font-size:13px}
+.quadro{width:100%;height:calc(100vh - 260px);min-height:420px;border:0;border-radius:16px;background:#fff;display:block}
+.minifoto{width:56px;height:56px;border-radius:12px;object-fit:cover;background:#f1f1f3;flex:0 0 auto}
 .tabs{display:flex;gap:6px;overflow-x:auto;padding:12px 0 0;scrollbar-width:none}
 .tabs::-webkit-scrollbar{display:none}
 .tab{flex:0 0 auto;padding:9px 13px;border:0;background:#f1f1f3;color:#1d1d1f;border-radius:999px;font-size:14px}
@@ -2400,15 +2404,19 @@ summary{font-size:13px;color:#ee4d2d;cursor:pointer}
 .legenda{display:flex;justify-content:space-between;color:#9a9aa0;font-size:11px}
 </style></head><body>
 <header>
-  <div class="topo">
-    <h1>Garimpo</h1>
+  <div class="perfil">
+    <img src="/icone-192.png" alt="Garimpo">
+    <div class="cresce">
+      <h1>Garimpo</h1>
+      <p class="bio" id="bio">carregando…</p>
+    </div>
     <button id="btpausa" class="b linha2 sec">...</button>
   </div>
   <div class="tabs" id="tabs"></div>
 </header>
 <main id="app"><div class="carregando">Carregando...</div></main>
 <script>
-var VIEWS=[["inicio","Início"],["ofertas","Ofertas"],["campanhas","Campanhas"],["agenda","Calendário"],["comissoes","Comissões"],["conexoes","Conexões"],["ajustes","Ajustes"]];
+var VIEWS=[["inicio","Início"],["vitrine","Vitrine"],["ofertas","Ofertas"],["campanhas","Campanhas"],["agenda","Calendário"],["comissoes","Comissões"],["conexoes","Conexões"],["ajustes","Ajustes"]];
 var CANAIS=[["telegram","Telegram"],["vitrine","Vitrine"],["instagram","Instagram"],["tiktok","TikTok"],["whatsapp","WhatsApp"]];
 var MANUAIS={instagram:1,tiktok:1,whatsapp:1};
 var view="inicio", S=null, editando=null, rascunho=null, abrirForm=false, detalhesPuxados={};
@@ -2480,7 +2488,7 @@ function pintarPausa(){
 }
 function pintar(){
   pintarTabs(); pintarPausa();
-  var f={inicio:vInicio,ofertas:vOfertas,campanhas:vCampanhas,agenda:vAgenda,comissoes:vComissoes,conexoes:vConexoes,ajustes:vAjustes}[view];
+  var f={inicio:vInicio,vitrine:vVitrine,ofertas:vOfertas,campanhas:vCampanhas,agenda:vAgenda,comissoes:vComissoes,conexoes:vConexoes,ajustes:vAjustes}[view];
   el("app").innerHTML=f();
   if(f===vOfertas)ligarOfertas();
   if(f===vCampanhas)ligarCampanhas();
@@ -2489,6 +2497,12 @@ function pintar(){
   if(f===vConexoes)ligarConexoes();
   if(f===vAjustes)ligarAjustes();
   if(f===vInicio)ligarInicio();
+  if(f===vVitrine)ligarVitrine();
+  var bio=el("bio");
+  if(bio&&S){
+    var ativas=S.ofertas.filter(function(x){return x.status==="ativa";}).length;
+    bio.textContent=ativas+" ofertas na vitrine"+(S.tarefas.length?" · "+S.tarefas.length+" esperando você":"");
+  }
 }
 
 /* ---------------- início ---------------- */
@@ -2546,6 +2560,22 @@ function nomeCanal(c){
   return c;
 }
 
+/* ---------------- vitrine dentro do app ---------------- */
+function vVitrine(){
+  return '<div class="card"><h2>Sua vitrine, como o cliente vê</h2>'+
+    '<p class="sub">É a mesma página do link da bio. O que você aprova aqui aparece nela na hora.</p>'+
+    '<iframe class="quadro" id="quadro" src="/?app=1" title="Vitrine"></iframe>'+
+    '<button class="b" id="v_abrir">Abrir em tela cheia</button>'+
+    '<button class="b sec" id="v_copiar">Copiar link da bio</button>'+
+    '<button class="b sec" id="v_cat">Copiar link de Artigos cristãos</button>'+
+    '</div>';
+}
+function ligarVitrine(){
+  if(el("v_abrir"))el("v_abrir").onclick=function(){window.open(S.origem,"_blank");};
+  if(el("v_copiar"))el("v_copiar").onclick=function(){copiar(S.origem,this);};
+  if(el("v_cat"))el("v_cat").onclick=function(){copiar(S.origem+"/c/artigos-cristaos",this);};
+}
+
 /* ---------------- ofertas ---------------- */
 function vOfertas(){
   var o="";
@@ -2555,7 +2585,9 @@ function vOfertas(){
   if(!S.ofertas.length)o+='<p class="vazio">Nenhuma oferta ainda. Cadastre a primeira com o link que você gerou no painel da loja.</p>';
   o+=S.ofertas.map(function(x){
     var p=(x.pendencias||[]);
-    return '<div class="linha"><div class="cresce"><div class="tit">'+h(x.nome)+'</div>'+
+    return '<div class="linha">'+
+      (x.imagem?'<img class="minifoto" src="'+h(x.imagem)+'" alt="">':'<div class="minifoto"></div>')+
+      '<div class="cresce"><div class="tit">'+h(x.nome)+'</div>'+
       '<div class="sub">'+h(x.preco)+' · '+h(lojaNome(x.loja))+' · '+x.cliques+' cliques · '+h(x.status)+'</div>'+
       (p.length?'<div class="mini"><span class="tag no">falta: '+h(p.join(", "))+'</span></div>':'<div class="mini"><span class="tag ok">pronta</span></div>')+
       (x.preco_novo?'<div class="aviso">A loja está com '+h(x.preco_novo)+' agora (sua oferta diz '+h(x.preco)+'). <button class="b linha2" data-preco="'+h(x.id)+'" style="margin-top:6px">Aceitar '+h(x.preco_novo)+'</button></div>':'')+
