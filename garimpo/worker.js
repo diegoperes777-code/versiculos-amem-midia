@@ -2598,66 +2598,192 @@ function quebrarTexto(g,texto,largura,limite){
   if(atual&&linhas.length<limite)linhas.push(atual);
   return linhas;
 }
+function carregarFontes(){
+  try{
+    if(!document.getElementById("fontesStory")){
+      var l=document.createElement("link");
+      l.id="fontesStory";l.rel="stylesheet";
+      l.href="https://fonts.googleapis.com/css2?family=Anton&family=Inter:wght@400;600;800;900&display=swap";
+      document.head.appendChild(l);
+    }
+    if(!document.fonts||!document.fonts.load)return Promise.resolve();
+    return Promise.all([
+      document.fonts.load("400 130px Anton"),
+      document.fonts.load("900 58px Inter"),
+      document.fonts.load("800 42px Inter"),
+      document.fonts.load("400 34px Inter")
+    ]).catch(function(){});
+  }catch(e){return Promise.resolve();}
+}
+function fotoGrande(u){
+  if(u&&u.indexOf("mlstatic.com")>=0&&u.indexOf("D_NQ_NP_2X_")<0)return u.replace("D_NQ_NP_","D_NQ_NP_2X_");
+  return u;
+}
+/* nome comprido não pode vazar: a fonte encolhe até caber em duas linhas */
+function ajustarNome(g,nome,largura,maxLinhas,tamIni,tamMin,familia){
+  var tam=tamIni,linhas;
+  while(true){
+    g.font='900 '+tam+'px '+familia;
+    linhas=quebrarTexto(g,nome,largura,99);
+    var maior=0;
+    for(var i=0;i<linhas.length;i++)maior=Math.max(maior,g.measureText(linhas[i]).width);
+    if((linhas.length<=maxLinhas&&maior<=largura)||tam<=tamMin)break;
+    tam-=4;
+  }
+  if(linhas.length>maxLinhas){
+    linhas=linhas.slice(0,maxLinhas);
+    var u=linhas[maxLinhas-1],corte=u.lastIndexOf(" ");
+    linhas[maxLinhas-1]=(corte>8?u.slice(0,corte):u)+"...";
+  }
+  return {tam:tam,linhas:linhas};
+}
+function pilula(g,x,y,w,h,r){
+  g.beginPath();
+  g.moveTo(x+r,y);g.lineTo(x+w-r,y);g.quadraticCurveTo(x+w,y,x+w,y+r);
+  g.lineTo(x+w,y+h-r);g.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+  g.lineTo(x+r,y+h);g.quadraticCurveTo(x,y+h,x,y+h-r);
+  g.lineTo(x,y+r);g.quadraticCurveTo(x,y,x+r,y);
+  g.closePath();
+}
 function baixarStory(camp,bt){
   var o=S.ofertas.filter(function(x){return x.id===camp.oferta_id;})[0];
   if(!o){alert("Oferta não encontrada.");return;}
   bt.disabled=true;bt.textContent="Montando...";
-  var cv=document.createElement("canvas");cv.width=1080;cv.height=1920;
+  carregarFontes().then(function(){desenharStory(o,bt);});
+}
+function desenharStory(o,bt){
+  var L=1080,A=1920,FOTO=1150;
+  var cv=document.createElement("canvas");cv.width=L;cv.height=A;
   var g=cv.getContext("2d");
-  function fundo(){
-    g.fillStyle="#ee4d2d";g.fillRect(0,0,1080,1920);
-    g.fillStyle="#ffffff";g.fillRect(60,250,960,1420);
+  g.imageSmoothingEnabled=true;g.imageSmoothingQuality="high";
+  var ANTON='Anton, Impact, system-ui, sans-serif';
+  var INTER='Inter, system-ui, -apple-system, sans-serif';
+
+  function fundo(){ g.fillStyle="#0f0f12";g.fillRect(0,0,L,A); }
+
+  function marca(){
+    g.textAlign="left";
+    g.shadowColor="rgba(0,0,0,.55)";g.shadowBlur=18;g.shadowOffsetY=2;
+    g.fillStyle="#ffffff";g.font='900 40px '+INTER;
+    g.fillText("GARIMPO",60,105);
+    g.shadowColor="transparent";g.shadowBlur=0;g.shadowOffsetY=0;
+    var loja={shopee:"Shopee",mercadolivre:"Mercado Livre",tiktokshop:"TikTok Shop"}[o.loja]||"";
+    if(loja){
+      g.font='800 28px '+INTER;
+      var w=g.measureText(loja).width+44;
+      g.fillStyle="rgba(255,255,255,.92)";
+      pilula(g,L-60-w,66,w,52,26);g.fill();
+      g.fillStyle="#0f0f12";g.textAlign="center";
+      g.fillText(loja,L-60-w/2,101);
+    }
   }
+
+  function sombraFoto(){
+    var grad=g.createLinearGradient(0,FOTO-420,0,FOTO);
+    grad.addColorStop(0,"rgba(15,15,18,0)");
+    grad.addColorStop(1,"#0f0f12");
+    g.fillStyle=grad;g.fillRect(0,FOTO-420,L,420);
+  }
+
+  function temDesconto(){
+    var a=Number(String(o.preco_ref||"").replace(/[^0-9,.]/g,"").replace(",",".")),
+        b=Number(String(o.preco||"").replace(/[^0-9,.]/g,"").replace(",","."));
+    return !!(o.preco_ref&&o.preco_ref_fonte&&a&&b&&a>b)?[a,b]:null;
+  }
+
   function textos(){
     g.textAlign="center";
-    g.fillStyle="#ffffff";g.font="600 44px system-ui,sans-serif";
-    g.fillText("GARIMPO",540,150);
-    g.fillStyle="#1d1d1f";g.font="700 62px system-ui,sans-serif";
-    var linhas=quebrarTexto(g,o.nome,860,3),y=1200;
-    for(var i=0;i<linhas.length;i++){g.fillText(linhas[i],540,y);y+=76;}
-    if(o.beneficio){
-      g.fillStyle="#3a3a3e";g.font="400 40px system-ui,sans-serif";
-      var lb=quebrarTexto(g,o.beneficio,840,2);
-      for(var j=0;j<lb.length;j++){g.fillText(lb[j],540,y+20);y+=52;}
+    /* posições fixas, contadas de baixo para cima, para nada sair da tela */
+    var Y_NOME2=1300, Y_DE=1388, Y_PRECO=1560, Y_DICA=1655,
+        Y_PILULA=1700, H_PILULA=112, Y_AVISO=1878;
+
+    g.fillStyle="#ffffff";
+    var n=ajustarNome(g,o.nome||"",900,2,58,38,INTER);
+    g.font='900 '+n.tam+'px '+INTER;
+    var passo=Math.round(n.tam*1.24);
+    for(var i=n.linhas.length-1,y=Y_NOME2;i>=0;i--,y-=passo)g.fillText(n.linhas[i],L/2,y);
+
+    var d=temDesconto();
+    if(d){
+      var de="de R$ "+d[0].toFixed(2).replace(".",","),
+          pct=Math.round((1-d[1]/d[0])*100),
+          marca2="-"+pct+"%";
+      g.font='400 38px '+INTER;
+      var wde=g.measureText(de).width;
+      g.font='900 32px '+INTER;
+      var wpc=(pct>0)?g.measureText(marca2).width+40:0;
+      var total=wde+(wpc?wpc+20:0), x0=L/2-total/2;
+      g.textAlign="left";
+      g.font='400 38px '+INTER;g.fillStyle="#8a8a92";
+      g.fillText(de,x0,Y_DE);
+      g.strokeStyle="#8a8a92";g.lineWidth=3;
+      g.beginPath();g.moveTo(x0,Y_DE-12);g.lineTo(x0+wde,Y_DE-12);g.stroke();
+      if(wpc){
+        g.fillStyle="#ff5b2e";
+        pilula(g,x0+wde+20,Y_DE-40,wpc,54,27);g.fill();
+        g.fillStyle="#ffffff";g.font='900 32px '+INTER;g.textAlign="center";
+        g.fillText(marca2,x0+wde+20+wpc/2,Y_DE-2);
+      }
+      g.textAlign="center";
     }
-    g.fillStyle="#ee4d2d";g.font="800 96px system-ui,sans-serif";
-    g.fillText(precoTexto(o.preco),540,Math.min(y+120,1520));
-    g.fillStyle="#6b6b70";g.font="400 34px system-ui,sans-serif";
-    g.fillText("procure por",540,1600);
-    g.fillStyle="#1d1d1f";g.font="700 40px system-ui,sans-serif";
-    var ln=quebrarTexto(g,o.nome,900,1);
-    g.fillText(ln[0]||o.nome,540,1650);
-    g.fillStyle="#1d1d1f";g.font="600 36px system-ui,sans-serif";
-    g.fillText("no link da bio",540,1700);
-    g.fillStyle="#ffffff";g.font="400 28px system-ui,sans-serif";
-    g.fillText("Link de afiliada — eu recebo comissão, você não paga a mais",540,1790);
+
+    g.font='400 150px '+ANTON;
+    g.fillStyle="#ff5b2e";
+    g.shadowColor="rgba(255,91,46,.35)";g.shadowBlur=40;
+    g.fillText(precoTexto(o.preco),L/2,Y_PRECO);
+    g.shadowColor="transparent";g.shadowBlur=0;
+
+    g.fillStyle="#9a9aa4";g.font='400 32px '+INTER;
+    g.fillText("procure por este nome na vitrine",L/2,Y_DICA);
+
+    var rot="ABRIR NO LINK DA BIO";
+    g.font='800 42px '+INTER;
+    var wb=Math.min(g.measureText(rot).width+120,960);
+    g.fillStyle="#ff5b2e";
+    pilula(g,L/2-wb/2,Y_PILULA,wb,H_PILULA,H_PILULA/2);g.fill();
+    g.fillStyle="#ffffff";
+    g.fillText(rot,L/2,Y_PILULA+H_PILULA/2+15);
+
+    g.fillStyle="#6b6b74";g.font='400 26px '+INTER;
+    g.fillText("Link de afiliada — eu recebo comissão, você não paga a mais",L/2,Y_AVISO);
   }
+
   function exportar(){
     cv.toBlob(function(b){
       if(!b){bt.disabled=false;bt.textContent="Não consegui montar";return;}
       var a=document.createElement("a");
       a.href=URL.createObjectURL(b);
-      a.download="story-"+(o.nome||"oferta").replace(/[^a-zA-Z0-9]+/g,"-").toLowerCase()+".png";
+      a.download="story-"+(o.nome||"oferta").replace(/[^a-zA-Z0-9]+/g,"-").toLowerCase().slice(0,50)+".png";
       document.body.appendChild(a);a.click();document.body.removeChild(a);
       setTimeout(function(){URL.revokeObjectURL(a.href);},8000);
       bt.disabled=false;bt.textContent="Baixar Story pronto (1080x1920)";
     },"image/png");
   }
+
+  function comFoto(img){
+    var escala=Math.max(L/img.width,FOTO/img.height);
+    var lw=img.width*escala,lh=img.height*escala;
+    g.drawImage(img,(L-lw)/2,(FOTO-lh)/2,lw,lh);
+    sombraFoto();marca();textos();exportar();
+  }
+  function semFoto(){
+    g.fillStyle="#1b1b20";g.fillRect(0,0,L,FOTO);
+    g.fillStyle="#44444c";g.font='800 44px '+INTER;g.textAlign="center";
+    g.fillText("sem foto",L/2,FOTO/2);
+    sombraFoto();marca();textos();exportar();
+  }
+
   fundo();
+  if(!o.imagem){semFoto();return;}
+  var tentou=false;
   var img=new Image();
   img.crossOrigin="anonymous";
-  img.onload=function(){
-    var lado=Math.min(img.width,img.height);
-    g.drawImage(img,(img.width-lado)/2,(img.height-lado)/2,lado,lado,120,310,840,840);
-    textos();exportar();
-  };
+  img.onload=function(){comFoto(img);};
   img.onerror=function(){
-    g.fillStyle="#f1f1f3";g.fillRect(120,310,840,840);
-    g.fillStyle="#9a9aa0";g.font="400 40px system-ui,sans-serif";g.textAlign="center";
-    g.fillText("sem foto",540,760);
-    textos();exportar();
+    if(!tentou){tentou=true;img.src=fotoProxy(o.imagem);return;}
+    semFoto();
   };
-  if(o.imagem)img.src=fotoProxy(o.imagem);else img.onerror();
+  img.src=fotoProxy(fotoGrande(o.imagem));
 }
 function precoTexto(p){
   var v=Number(String(p||"").replace(/[^0-9,.-]/g,"").replace(/\\.(?=\\d{3}\\b)/g,"").replace(",","."));
