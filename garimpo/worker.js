@@ -57,6 +57,7 @@ export default {
       }
       if (p === "/setup") return await handleSetup(url, env);
 
+      if (p.startsWith("/img/")) return await handleImagem(p, env);
       if (p === "/manifest.webmanifest") return manifesto();
       if (p === "/sw.js") return trabalhador();
       if (p === "/icone-192.png") return pngResposta(ICONE_192);
@@ -307,6 +308,33 @@ async function tg(env, metodo, corpo) {
     return await r.json();
   } catch (e) {
     return { ok: false, description: String(e && e.message ? e.message : e) };
+  }
+}
+
+/* A foto chega pelo Telegram e fica hospedada lá; aqui a gente só
+   repassa, para o endereço da imagem nunca carregar o token. */
+async function handleImagem(pathname, env) {
+  const id = pathname.slice(5).split("?")[0];
+  const { token } = seg(env);
+  if (!token) return new Response("sem token", { status: 404 });
+  try {
+    const e = await ler(env);
+    const o = e.ofertas.find((x) => x.id === id);
+    if (!o || !o.foto_file_id) return new Response("sem foto", { status: 404 });
+    const info = await tg(env, "getFile", { file_id: o.foto_file_id });
+    if (!info || !info.ok || !info.result || !info.result.file_path) {
+      return new Response("sem foto", { status: 404 });
+    }
+    const r = await fetch("https://api.telegram.org/file/bot" + token + "/" + info.result.file_path);
+    if (!r.ok) return new Response("sem foto", { status: 404 });
+    return new Response(r.body, {
+      headers: {
+        "content-type": r.headers.get("content-type") || "image/jpeg",
+        "cache-control": "public, max-age=86400",
+      },
+    });
+  } catch {
+    return new Response("sem foto", { status: 404 });
   }
 }
 
@@ -845,8 +873,9 @@ async function publicarCanal(env, e, campanha, oferta, canal) {
     const legenda = campanha.pecas.telegram.texto;
     const botao = { inline_keyboard: [[{ text: "Ver a oferta na loja", url }]] };
     let r;
-    if (oferta.imagem) {
-      r = await tg(env, "sendPhoto", { chat_id: CANAL, photo: oferta.imagem, caption: legenda, parse_mode: "Markdown", reply_markup: botao });
+    const foto = oferta.foto_file_id || oferta.imagem;
+    if (foto) {
+      r = await tg(env, "sendPhoto", { chat_id: CANAL, photo: foto, caption: legenda, parse_mode: "Markdown", reply_markup: botao });
     }
     if (!r || !r.ok) {
       r = await tg(env, "sendMessage", { chat_id: CANAL, text: legenda, parse_mode: "Markdown", reply_markup: botao, disable_web_page_preview: false });
@@ -1129,6 +1158,28 @@ async function handleTelegram(request, env, ctx) {
   const linkPainel = `${e.config.origem}/app?k=${encodeURIComponent(chave)}`;
   const resp = (t, extra) => tg(env, "sendMessage", { chat_id: chatId, text: t, parse_mode: "Markdown", disable_web_page_preview: true, ...(extra || {}) });
 
+  /* ---- foto mandada pelo Telegram vira a foto da oferta ---- */
+  if (Array.isArray(msg.photo) && msg.photo.length) {
+    const maior = msg.photo[msg.photo.length - 1];
+    const legenda = String(msg.caption || "").trim().toLowerCase();
+    let alvo = null;
+    if (legenda) {
+      alvo = e.ofertas.find((o) => o.id === legenda) ||
+             e.ofertas.find((o) => (o.nome || "").toLowerCase().includes(legenda));
+    }
+    if (!alvo) alvo = e.ofertas.find((o) => !o.foto_file_id && o.status === "ativa");
+    if (!alvo) {
+      await resp("Cadastre a oferta primeiro, depois me mande a foto que eu prendo nela.");
+      return new Response("ok");
+    }
+    alvo.foto_file_id = maior.file_id;
+    alvo.imagem = e.config.origem + "/img/" + alvo.id;
+    registrar(e, "foto", `Foto recebida para ${alvo.nome}.`);
+    await gravar(env, e);
+    await resp(`📷 Foto salva em *${alvo.nome}*.\n\nSe não era essa oferta, mande a foto de novo escrevendo o nome dela na legenda.`);
+    return new Response("ok");
+  }
+
   /* ---- /add Nome | Preço | Link | Imagem  (continua igual ao de antes) ---- */
   if (/^\/add\b/i.test(texto)) {
     const partes = texto.replace(/^\/add\s*/i, "").split("|").map((x) => x.trim());
@@ -1387,6 +1438,7 @@ async function handleApi(p, url, request, env, ctx) {
       consultado_em: d.consultado_em ? localParaEpoch(d.consultado_em) : (o.consultado_em || agora()),
       validade: d.validade ? localParaEpoch(d.validade) : 0,
       status: d.status || o.status || "ativa",
+      foto_file_id: o.foto_file_id || "",
     });
     registrar(e, "oferta", `${o.nome} salva.`);
     await gravar(env, e);
@@ -1524,8 +1576,9 @@ async function mandarPreviaTelegram(env, e, c, o) {
     pend.length ? "⚠️ Falta: " + pend.join("; ") : "Tudo conferido.",
   ].join("\n");
   const botoes = { inline_keyboard: [[{ text: "✅ Aprovar e publicar", callback_data: "ap:" + c.id }, { text: "🗑️ Descartar", callback_data: "ds:" + c.id }]] };
-  if (o && o.imagem) {
-    const r = await tg(env, "sendPhoto", { chat_id: admin, photo: o.imagem, caption: texto, parse_mode: "Markdown", reply_markup: botoes });
+  const fotoPrevia = o && (o.foto_file_id || o.imagem);
+  if (fotoPrevia) {
+    const r = await tg(env, "sendPhoto", { chat_id: admin, photo: fotoPrevia, caption: texto, parse_mode: "Markdown", reply_markup: botoes });
     if (r && r.ok) return r;
   }
   return tg(env, "sendMessage", { chat_id: admin, text: texto, parse_mode: "Markdown", reply_markup: botoes, disable_web_page_preview: true });
@@ -1926,6 +1979,12 @@ function formOferta(){
     return '<label>'+h(d.r)+'</label><input data-det="'+h(d.k)+'" value="'+h(v)+'">';
   }).join("");
   var o='<div class="card"><h2>'+(editando?"Editar oferta":"Nova oferta")+'</h2>';
+  if(!editando){
+    o+='<label>Caminho rápido: colar da loja</label>';
+    o+='<textarea id="f_colar" placeholder="Na Shopee toque em Compartilhar e cole tudo aqui. Eu separo nome, preço e link."></textarea>';
+    o+='<button class="b sec" id="f_separar">Separar nome, preço e link</button>';
+    o+='<div class="sub" id="f_status2"></div>';
+  }
   o+='<label>Nome fácil de localizar na vitrine (o mesmo que você vai falar no vídeo)</label><input id="f_nome" value="'+h(x.nome||"")+'" placeholder="Organizador de Pia">';
   o+='<label>Loja</label><select id="f_loja">'+["shopee","mercadolivre","tiktokshop","outra"].map(function(l){return '<option value="'+l+'"'+(x.loja===l?" selected":"")+'>'+lojaNome(l)+'</option>';}).join("")+'</select>';
   o+='<label>Link de afiliada (cole exatamente como saiu do painel oficial)</label><input id="f_link" value="'+h(x.link||"")+'" placeholder="https://...">';
@@ -1938,6 +1997,7 @@ function formOferta(){
      '<div><label>Onde você viu esse preço</label><input id="f_reffonte" value="'+h(x.preco_ref_fonte||"")+'" placeholder="página do produto, 29/11"></div></div>';
   o+='<div class="aviso">Sem preço de referência e sem a fonte, nenhuma peça anuncia desconto — só o preço conferido.</div>';
   o+='<label>Foto (endereço da imagem)</label><input id="f_img" value="'+h(x.imagem||"")+'" placeholder="https://...jpg">';
+  o+='<div class="sub">Mais fácil: salve a foto do produto na galeria, salve a oferta aqui e mande a foto para o @OGarimpoBrBot no Telegram. Ela entra sozinha nesta oferta.</div>';
   o+='<label>Problema do dia a dia que ele resolve</label><input id="f_prob" value="'+h(x.problema||"")+'" placeholder="A pia vive cheia de esponja e detergente espalhados">';
   o+='<label>Benefício que a pessoa consegue observar</label><input id="f_ben" value="'+h(x.beneficio||"")+'" placeholder="Seca a esponja e libera a bancada">';
   if(campos)o+='<h3>Detalhes desta categoria (use só o que está no anúncio)</h3>'+campos;
@@ -1954,6 +2014,17 @@ function ligarOfertas(){
   if(el("f_cancelar"))el("f_cancelar").onclick=function(){abrirForm=false;editando=null;pintar();};
   if(el("f_cat"))el("f_cat").onchange=function(){
     editando=coletarOferta();editando.categoria=this.value;abrirForm=true;pintar();
+  };
+  if(el("f_separar"))el("f_separar").onclick=function(){
+    var t=el("f_colar").value;
+    if(!t.trim()){alert("Cole primeiro o texto que a loja compartilhou.");return;}
+    var r=separarTexto(t), veio=[];
+    if(r.link){el("f_link").value=r.link;veio.push("link");if(el("f_loja"))el("f_loja").value=lojaDoLink(r.link);}
+    if(r.nome&&!el("f_nome").value){el("f_nome").value=r.nome;veio.push("nome");}
+    if(r.preco&&!el("f_preco").value){el("f_preco").value=r.preco;veio.push("preço");}
+    el("f_status2").textContent=veio.length
+      ? "Separei: "+veio.join(", ")+". Confira antes de salvar."
+      : "Não achei link, nome nem preço nesse texto.";
   };
   if(el("f_puxar"))el("f_puxar").onclick=function(){
     var link=el("f_link").value.trim();
@@ -2022,6 +2093,39 @@ function canaisDaOferta(of){
     lista.push(k);
   }
   return lista.length?lista:["telegram","vitrine"];
+}
+/* o texto que a loja compartilha vem bagunçado: link, preço e nome
+   misturados. Aqui a gente separa sem inventar nada. */
+function separarTexto(t){
+  var r={link:"",preco:"",nome:""};
+  var m=t.match(/https?:\/\/[^\s"'<>]+/);
+  if(m)r.link=m[0].replace(/[.,;)\]]+$/,"");
+  var p=t.match(/R\$\s*([0-9][0-9.]*,[0-9]{2})/i)||t.match(/R\$\s*([0-9]+[.,]?[0-9]*)/i);
+  if(p)r.preco=p[1];
+  var linhas=t.split(/[\n\r]+/),cand="";
+  for(var i=0;i<linhas.length;i++){
+    var l=linhas[i].replace(/https?:\/\/[^\s]+/g,"").replace(/R\$\s*[0-9][0-9.,]*/gi,"").trim();
+    l=l.replace(/^[-–•*\s]+/,"").trim();
+    if(l.length<6)continue;
+    if(/^(compre|confira|ofertas?|frete gr[áa]tis|cupom)\b/i.test(l)&&l.length<25)continue;
+    if(l.length>cand.length)cand=l;
+  }
+  cand=cand.split("|")[0].trim();
+  if(cand.length>70){
+    var corte=cand.slice(0,70);
+    var esp=corte.lastIndexOf(" ");
+    cand=corte.slice(0,esp>30?esp:70).trim();
+  }
+  r.nome=cand;
+  return r;
+}
+function lojaDoLink(u){
+  var h2="";
+  try{h2=new URL(u).hostname.toLowerCase();}catch(e){return "outra";}
+  if(/shopee|shp\.ee/.test(h2))return "shopee";
+  if(/mercadoli/.test(h2))return "mercadolivre";
+  if(/tiktok/.test(h2))return "tiktokshop";
+  return "outra";
 }
 function paraInput(ms){
   var d=new Date(ms-0+(-4)*3600000);
