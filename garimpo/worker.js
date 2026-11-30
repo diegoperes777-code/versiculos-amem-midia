@@ -78,6 +78,11 @@ export default {
       /* clique rastreado: /ir/<idOferta>?c=<canal> */
       if (p.startsWith("/ir/")) return await handleClique(p, url, env, ctx);
 
+      /* página própria de cada oferta: /o/<id> */
+      if (p.startsWith("/o/")) {
+        return html(await renderOferta(env, decodeURIComponent(p.slice(3))));
+      }
+
       /* vitrine por categoria (link da bio): /c/artigos-cristaos */
       if (p.startsWith("/c/")) {
         if (ctx && ctx.waitUntil) ctx.waitUntil(processarFila(env).catch(() => {}));
@@ -1303,6 +1308,23 @@ function cliquesPorCategoria(e) {
   }
   return r;
 }
+/* os últimos dias, para o gráfico do painel */
+function cliquesPorDia(e, dias) {
+  const soma = {};
+  for (const [k, v] of Object.entries(e.cliques || {})) {
+    if (!k.startsWith("dia|")) continue;
+    const dia = k.split("|")[1];
+    if (!dia) continue;
+    soma[dia] = (soma[dia] || 0) + v;
+  }
+  const saida = [];
+  for (let i = dias - 1; i >= 0; i--) {
+    const d = dataLocalISO(agora() - i * 86400000);
+    saida.push({ dia: d, n: soma[d] || 0 });
+  }
+  return saida;
+}
+
 function cliquesDaOferta(e, id) {
   let n = 0;
   for (const [k, v] of Object.entries(e.cliques || {})) {
@@ -1323,6 +1345,9 @@ function precisaDeMim(e) {
       t.push({ acao: "Confirmar link da " + (LOJAS[o.loja] ? LOJAS[o.loja].nome : "loja"), alvo: o.nome, tela: "produtos", id: o.id });
     } else if (!o.link) {
       t.push({ acao: "Inserir link de afiliada", alvo: o.nome, tela: "produtos", id: o.id });
+    }
+    if (o.preco_novo && o.status === "ativa") {
+      t.push({ acao: "Conferir preço novo (" + precoBonito(o.preco) + " → " + precoBonito(o.preco_novo) + ")", alvo: o.nome, tela: "ofertas", id: o.id });
     }
     if (o.validade && o.validade < agora() && o.status === "ativa") {
       t.push({ acao: "Conferir preço (validade vencida)", alvo: o.nome, tela: "produtos", id: o.id });
@@ -1365,6 +1390,35 @@ async function rotinaSupervisor(env) {
     }
   }
 
+  /* vigia de preço: uma vez por hora, poucas ofertas por vez, para não
+     gastar gravação nem tempo do plano grátis */
+  if (!e.config.ultima_vigia || agora() - e.config.ultima_vigia > 3600000) {
+    e.config.ultima_vigia = agora();
+    mudou = true;
+    const candidatas = e.ofertas.filter((o) =>
+      o.status === "ativa" && o.loja === "mercadolivre" && o.link &&
+      (!o.preco_checado_em || agora() - o.preco_checado_em > 20 * 3600000)
+    ).slice(0, 5);
+    for (const o of candidatas) {
+      o.preco_checado_em = agora();
+      const achado = await conferirPreco(o.link);
+      if (!achado) continue;
+      const antes = precoNumero(o.preco), agora2 = precoNumero(achado);
+      if (!antes || !agora2 || Math.abs(antes - agora2) < 0.01) { o.preco_novo = ""; continue; }
+      o.preco_novo = achado;
+      const caiu = agora2 < antes;
+      registrar(e, "preco", `${o.nome}: ${caiu ? "caiu" : "subiu"} de ${precoBonito(o.preco)} para ${precoBonito(achado)}.`);
+      await tg(env, "sendMessage", {
+        chat_id: seg(env).admin,
+        parse_mode: "Markdown",
+        text: (caiu ? "📉 *Preço caiu*" : "📈 *Preço subiu*") + `\n\n${o.nome}\n` +
+              `${precoBonito(o.preco)} → *${precoBonito(achado)}*\n\n` +
+              (caiu ? "Boa hora para republicar." : "Confira antes de divulgar de novo — a peça ainda anuncia o preço antigo.") +
+              `\n\nAbra o painel em Ofertas para aceitar o novo preço.`,
+      });
+    }
+  }
+
   /* resumo diário no seu Telegram privado */
   const cfg = e.config.resumo_diario;
   if (cfg.ativo && horaLocal() >= (cfg.hora || "20:00") && e.config.ultimo_resumo !== dataLocalISO()) {
@@ -1373,6 +1427,25 @@ async function rotinaSupervisor(env) {
     await enviarResumo(env, e);
   }
   if (mudou) await gravar(env, e);
+}
+
+/* lê de novo a página do produto só para comparar o preço */
+async function conferirPreco(link) {
+  try {
+    const r = await fetch(link, {
+      redirect: "follow",
+      headers: { "user-agent": UA_ROBO, accept: "text/html" },
+    });
+    if (!r.ok) return "";
+    const inteiro = await r.text();
+    const html = inteiro.slice(0, 600000);
+    const p = produtoEstruturado(html);
+    const oferta = (Array.isArray(p.offers) ? p.offers[0] : p.offers) || {};
+    const bruto = oferta.price || meta(html.split(/<\/head\s*>/i, 1)[0].slice(0, 150000), ["product:price:amount", "og:price:amount"]) || precoNaPagina(html);
+    return limparPreco(bruto);
+  } catch {
+    return "";
+  }
 }
 
 async function enviarResumo(env, e) {
@@ -1677,7 +1750,7 @@ async function handleApi(p, url, request, env, ctx) {
       fila: e.fila.filter((f) => f.status === "espera" || f.status === "revisar").sort((a, b) => a.quando - b.quando),
       tarefas: precisaDeMim(e),
       comissoes: { total: resumoComissoes(e, 0), mes: resumoComissoes(e, 30), pedidos: e.pedidos.length },
-      cliques: { por_canal: cliquesPorCanal(e), por_categoria: cliquesPorCategoria(e) },
+      cliques: { por_canal: cliquesPorCanal(e), por_categoria: cliquesPorCategoria(e), por_dia: cliquesPorDia(e, 14) },
       conexoes: statusConexoes(e, !!seg(env).token, !!(credShopee(env).appId && credShopee(env).secret)),
       log: e.log.slice(-40).reverse(),
       agora: epochParaLocalInput(agora()),
@@ -1713,6 +1786,8 @@ async function handleApi(p, url, request, env, ctx) {
       validade: d.validade ? localParaEpoch(d.validade) : 0,
       status: d.status || o.status || "ativa",
       cupom: (d.cupom || "").trim().toUpperCase(),
+      preco_novo: d.preco ? "" : (o.preco_novo || ""),
+      preco_checado_em: o.preco_checado_em || 0,
       destaque: !!d.destaque,
       foto_file_id: o.foto_file_id || "",
     });
@@ -1726,6 +1801,17 @@ async function handleApi(p, url, request, env, ctx) {
   if (p === "/api/importar") {
     const r = await importarDoLink((corpo.link || "").trim(), env);
     return jsonOk(r);
+  }
+
+  if (p === "/api/oferta/aceitar-preco") {
+    const o = e.ofertas.find((x) => x.id === corpo.id);
+    if (!o || !o.preco_novo) return Response.json({ erro: "nada para aceitar" }, { status: 404 });
+    registrar(e, "preco", `${o.nome}: preço atualizado de ${precoBonito(o.preco)} para ${precoBonito(o.preco_novo)}.`);
+    o.preco = o.preco_novo;
+    o.preco_novo = "";
+    o.consultado_em = agora();
+    await gravar(env, e);
+    return jsonOk({ ok: true, preco: o.preco });
   }
 
   if (p === "/api/oferta/apagar") {
@@ -2007,6 +2093,7 @@ async function renderVitrine(env, catSlug, ordem) {
       ${o.cupom ? `<button class="cupom" data-cupom="${esc(o.cupom)}">Cupom ${esc(o.cupom)} · tocar para copiar</button>` : ""}
       <div class="acoes">
         <a class="btn" href="/ir/${esc(o.id)}?c=vitrine" rel="nofollow sponsored" target="_blank">Ver na loja</a>
+        <a class="detalhes" href="/o/${esc(o.id)}">Detalhes</a>
         <button class="compartilhar" data-nome="${esc(o.nome)}" data-url="${esc(origem)}/ir/${esc(o.id)}?c=indicacao">Compartilhar</button>
       </div>
     </article>`;
@@ -2071,7 +2158,7 @@ h2{margin:0 0 5px;font-size:16px;line-height:1.25}
 .cupom{display:block;width:100%;margin:10px 0 0;padding:10px;border:1px dashed #ee4d2d;background:#fff8f6;color:#c3341a;border-radius:10px;font-size:13px;font-weight:700;font-family:inherit}
 .acoes{display:flex;gap:8px;margin-top:10px}
 .btn{flex:1;display:block;background:#ee4d2d;color:#fff;text-decoration:none;padding:11px 16px;border-radius:10px;font-size:15px;font-weight:600;text-align:center}
-.compartilhar{flex:0 0 auto;background:#f1f1f3;color:#1d1d1f;border:0;border-radius:10px;padding:11px 16px;font-size:14px;font-family:inherit;font-weight:600}
+.compartilhar,.detalhes{flex:0 0 auto;background:#f1f1f3;color:#1d1d1f;border:0;border-radius:10px;padding:11px 14px;font-size:14px;font-family:inherit;font-weight:600;text-decoration:none;display:inline-block}
 .vazio{background:#fff;border-radius:16px;padding:26px 18px;text-align:center;color:#6b6b70}
 footer{padding:0 16px 34px;color:#9a9aa0;font-size:11px;line-height:1.5;text-align:center}
 </style></head><body>
@@ -2130,6 +2217,117 @@ lista.addEventListener("click",function(ev){
         setTimeout(function(){s.textContent=antes;},2000);
       }).catch(function(){});
     }
+  }
+});
+</script>
+</body></html>`;
+}
+
+async function renderOferta(env, id) {
+  const e = await ler(env);
+  const o = e.ofertas.find((x) => x.id === id);
+  const origem = e.config.origem || "https://garimpo.diegoperes777.workers.dev";
+  if (!o || o.status !== "ativa" || !o.link) {
+    return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Oferta encerrada · Garimpo</title>
+<style>body{margin:0;background:#f6f6f6;font-family:system-ui,sans-serif;color:#1d1d1f;display:flex;align-items:center;justify-content:center;height:100vh;text-align:center;padding:24px}
+a{color:#ee4d2d}</style></head><body><div><h1 style="font-size:20px">Essa oferta saiu do ar</h1>
+<p style="color:#6b6b70;font-size:14px">O preço mudou ou o produto acabou.</p>
+<p><a href="/">Ver os achadinhos de agora</a></p></div></body></html>`;
+  }
+  const img = linkSeguro(o.imagem);
+  const det = detalhesTexto(o, 8);
+  const temDesc = temDescontoVerificavel(o);
+  const cat = e.categorias.find((c) => c.slug === o.categoria);
+  const desc = (o.beneficio || o.problema || "") + " · " + precoBonito(o.preco) + " na " + (LOJAS[o.loja] ? LOJAS[o.loja].nome : "loja");
+
+  return `<!DOCTYPE html>
+<html lang="pt-BR"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${esc(o.nome)} · Garimpo</title>
+<meta name="description" content="${esc(desc)}">
+<meta property="og:type" content="product">
+<meta property="og:site_name" content="Garimpo">
+<meta property="og:title" content="${esc(o.nome)}">
+<meta property="og:description" content="${esc(desc)}">
+${img ? `<meta property="og:image" content="${esc(img)}">` : ""}
+<meta name="twitter:card" content="${img ? "summary_large_image" : "summary"}">
+<link rel="icon" href="/icone-192.png" sizes="192x192">
+<meta name="theme-color" content="#ee4d2d">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#fff;color:#1d1d1f;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{padding:14px 16px;display:flex;align-items:center;gap:10px;border-bottom:1px solid #f1f1f3}
+header img{width:34px;height:34px;border-radius:10px}
+header a{color:#1d1d1f;text-decoration:none;font-weight:700;font-size:16px}
+header span{color:#ee4d2d}
+.foto{width:100%;aspect-ratio:1/1;object-fit:contain;background:#fafafa;display:block}
+.semfoto{width:100%;aspect-ratio:1/1;background:#f1f1f3;display:flex;align-items:center;justify-content:center;color:#9a9aa0}
+main{padding:18px 16px 120px}
+h1{margin:0 0 10px;font-size:20px;line-height:1.3}
+.porque{background:#fff8f6;border-left:3px solid #ee4d2d;padding:12px 14px;border-radius:0 10px 10px 0;margin:0 0 16px;font-size:14px;line-height:1.5}
+.porque b{display:block;margin-bottom:3px;font-size:12px;text-transform:uppercase;letter-spacing:.5px;color:#ee4d2d}
+.preco{margin:0 0 4px;font-size:16px}
+.preco s{color:#9a9aa0;margin-right:6px}
+.preco b{color:#ee4d2d;font-size:30px}
+.off{background:#e8f6ec;color:#1b7a3d;border-radius:6px;padding:2px 8px;font-size:13px;font-weight:700;margin-left:6px}
+.loja{color:#6b6b70;font-size:12px;margin:0 0 18px}
+table{width:100%;border-collapse:collapse;margin:0 0 18px;font-size:14px}
+td{padding:9px 0;border-bottom:1px solid #f4f4f6;vertical-align:top}
+td:first-child{color:#6b6b70;width:42%}
+.cupom{display:block;width:100%;padding:12px;border:1px dashed #ee4d2d;background:#fff8f6;color:#c3341a;border-radius:10px;font-size:14px;font-weight:700;font-family:inherit;margin:0 0 18px}
+.barra{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid #f1f1f3;padding:12px 16px calc(12px + env(safe-area-inset-bottom));display:flex;gap:8px}
+.btn{flex:1;background:#ee4d2d;color:#fff;text-decoration:none;padding:15px;border-radius:12px;font-size:16px;font-weight:700;text-align:center}
+.sec{flex:0 0 auto;background:#f1f1f3;border:0;border-radius:12px;padding:15px 18px;font-family:inherit;font-size:15px;font-weight:600}
+footer{padding:0 16px 24px;color:#9a9aa0;font-size:11px;line-height:1.5}
+</style></head><body>
+<header>
+  <img src="/icone-192.png" alt="">
+  <a href="${cat ? "/c/" + esc(cat.slug) : "/"}">Garimpo <span>·</span> ${esc(cat ? cat.nome : "Achadinhos")}</a>
+</header>
+${img ? `<img class="foto" src="${esc(img)}" alt="${esc(o.nome)}">` : `<div class="semfoto">sem foto</div>`}
+<main>
+  <h1>${esc(o.nome)}</h1>
+  ${o.beneficio ? `<p class="porque"><b>Por que eu indico</b>${esc(o.beneficio)}</p>` : ""}
+  ${temDesc
+    ? `<p class="preco"><s>${esc(precoBonito(o.preco_ref))}</s><b>${esc(precoBonito(o.preco))}</b><span class="off">−${descontoPct(o)}%</span></p>`
+    : `<p class="preco"><b>${esc(precoBonito(o.preco))}</b></p>`}
+  <p class="loja">na ${esc(LOJAS[o.loja] ? LOJAS[o.loja].nome : "loja")} · preço conferido em ${esc(carimbo(o.consultado_em))}</p>
+  ${o.cupom ? `<button class="cupom" id="cupom" data-cupom="${esc(o.cupom)}">Cupom ${esc(o.cupom)} · tocar para copiar</button>` : ""}
+  ${det.length ? `<table>${det.map((d) => {
+      const i = d.indexOf(":");
+      return `<tr><td>${esc(d.slice(0, i))}</td><td>${esc(d.slice(i + 1).trim())}</td></tr>`;
+    }).join("")}</table>` : ""}
+  ${o.problema ? `<p style="font-size:14px;color:#3a3a3e;line-height:1.5">${esc(o.problema)}</p>` : ""}
+</main>
+<footer>
+  Link de afiliada: eu recebo uma comissão pelas compras feitas por aqui, sem custo a mais para você.
+  Preço, frete e disponibilidade são conferidos na página do produto, na própria loja.
+</footer>
+<div class="barra">
+  <a class="btn" href="/ir/${esc(o.id)}?c=pagina" rel="nofollow sponsored" target="_blank">Ver na loja</a>
+  <button class="sec" id="compartilhar">Compartilhar</button>
+</div>
+<script>
+var c=document.getElementById("cupom");
+if(c)c.addEventListener("click",function(){
+  var cod=c.getAttribute("data-cupom");
+  if(navigator.clipboard&&navigator.clipboard.writeText)
+    navigator.clipboard.writeText(cod).then(function(){
+      var a=c.textContent;c.textContent="Cupom "+cod+" copiado!";
+      setTimeout(function(){c.textContent=a;},2000);
+    }).catch(function(){});
+});
+document.getElementById("compartilhar").addEventListener("click",function(){
+  var d={title:document.title,text:${JSON.stringify(o.nome)},url:location.href};
+  if(navigator.share)navigator.share(d).catch(function(){});
+  else if(navigator.clipboard&&navigator.clipboard.writeText){
+    var b=this;
+    navigator.clipboard.writeText(location.href).then(function(){
+      var a=b.textContent;b.textContent="Copiado!";
+      setTimeout(function(){b.textContent=a;},2000);
+    }).catch(function(){});
   }
 });
 </script>
@@ -2195,6 +2393,11 @@ pre{white-space:pre-wrap;word-break:break-word;background:#fafafa;border:1px sol
 details{margin-top:8px}
 summary{font-size:13px;color:#ee4d2d;cursor:pointer}
 .carregando{text-align:center;color:#6b6b70;padding:40px 0}
+.graf{display:flex;gap:4px;align-items:flex-end;height:96px;margin:12px 0 4px}
+.graf .b{flex:1;display:flex;align-items:flex-end;height:100%}
+.graf i{display:block;width:100%;background:#ee4d2d;border-radius:4px;min-height:3px}
+.graf .b.vazio i{background:#ececed}
+.legenda{display:flex;justify-content:space-between;color:#9a9aa0;font-size:11px}
 </style></head><body>
 <header>
   <div class="topo">
@@ -2311,6 +2514,7 @@ function vInicio(){
   var c=S.comissoes.mes, cl=S.cliques.por_canal, tot=0;
   for(var kk in cl)tot+=cl[kk];
   o+='<div class="card"><h2>Resultados</h2>';
+  o+=grafico(S.cliques.por_dia||[]);
   o+='<div class="linha"><div class="cresce"><div class="tit">Cliques nos links</div><div class="sub">'+
      (tot?Object.keys(cl).map(function(k){return nomeCanal(k)+": "+cl[k];}).join(" · "):"dado indisponível")+'</div></div></div>';
   o+='<div class="linha"><div class="cresce"><div class="tit">Comissões (30 dias)</div><div class="sub">'+
@@ -2318,6 +2522,20 @@ function vInicio(){
       "dado indisponível — importe o CSV da loja em Comissões")+'</div></div></div>';
   o+='<button class="b sec" data-ir="comissoes">Ver comissões</button></div>';
   return o;
+}
+function grafico(dias){
+  if(!dias.length)return "";
+  var max=1,soma=0;
+  for(var i=0;i<dias.length;i++){max=Math.max(max,dias[i].n);soma+=dias[i].n;}
+  var barras=dias.map(function(d){
+    var alt=Math.round(d.n/max*100);
+    return '<div class="b'+(d.n?"":" vazio")+'" title="'+h(d.dia)+': '+d.n+'"><i style="height:'+(d.n?Math.max(alt,4):4)+'%"></i></div>';
+  }).join("");
+  var ini=dias[0].dia.slice(8,10)+"/"+dias[0].dia.slice(5,7);
+  var fim=dias[dias.length-1].dia.slice(8,10)+"/"+dias[dias.length-1].dia.slice(5,7);
+  return '<div class="sub">'+soma+' cliques nos últimos '+dias.length+' dias</div>'+
+         '<div class="graf">'+barras+'</div>'+
+         '<div class="legenda"><span>'+ini+'</span><span>hoje ('+fim+')</span></div>';
 }
 function ligarInicio(){
   var bs=document.querySelectorAll("[data-ir]");
@@ -2340,8 +2558,10 @@ function vOfertas(){
     return '<div class="linha"><div class="cresce"><div class="tit">'+h(x.nome)+'</div>'+
       '<div class="sub">'+h(x.preco)+' · '+h(lojaNome(x.loja))+' · '+x.cliques+' cliques · '+h(x.status)+'</div>'+
       (p.length?'<div class="mini"><span class="tag no">falta: '+h(p.join(", "))+'</span></div>':'<div class="mini"><span class="tag ok">pronta</span></div>')+
+      (x.preco_novo?'<div class="aviso">A loja está com '+h(x.preco_novo)+' agora (sua oferta diz '+h(x.preco)+'). <button class="b linha2" data-preco="'+h(x.id)+'" style="margin-top:6px">Aceitar '+h(x.preco_novo)+'</button></div>':'')+
       '</div><div><button class="b linha2 sec" data-ed="'+h(x.id)+'">Editar</button>'+
-      '<button class="b linha2" data-camp="'+h(x.id)+'" style="margin-top:6px">Campanha</button></div></div>';
+      '<button class="b linha2" data-camp="'+h(x.id)+'" style="margin-top:6px">Campanha</button>'+
+      '<button class="b linha2 sec" data-link="'+h(x.id)+'" style="margin-top:6px">Copiar link</button></div></div>';
   }).join("");
   o+='</div>';
   return o;
@@ -2488,6 +2708,15 @@ function ligarOfertas(){
       editando.validade_input=editando.validade?paraInput(editando.validade):"";
     }
     abrirForm=true;pintar();window.scrollTo(0,0);
+  };
+  var pcs=document.querySelectorAll("[data-preco]");
+  for(var p3=0;p3<pcs.length;p3++)pcs[p3].onclick=function(){
+    var b=this;b.disabled=true;b.textContent="Atualizando...";
+    api("/api/oferta/aceitar-preco",{id:this.getAttribute("data-preco")}).then(carregar);
+  };
+  var lks=document.querySelectorAll("[data-link]");
+  for(var k2=0;k2<lks.length;k2++)lks[k2].onclick=function(){
+    copiar(S.origem+"/o/"+this.getAttribute("data-link"),this);
   };
   var cps=document.querySelectorAll("[data-camp]");
   for(var j=0;j<cps.length;j++)cps[j].onclick=function(){
