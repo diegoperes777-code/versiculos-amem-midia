@@ -17,6 +17,13 @@ Elas **não** ficam neste repositório, que é público. Ficam na Cloudflare, em
 |---|---|
 | `BOT_TOKEN` | token do @OGarimpoBrBot (pegue no @BotFather com `/mytoken`) |
 | `PAINEL_KEY` | uma senha sua; é ela que abre o painel |
+| `SHOPEE_APP_ID` | opcional: App ID da API de Afiliados da Shopee |
+| `SHOPEE_SECRET` | opcional: App Secret da mesma API |
+
+As duas últimas só existem depois que a Shopee aprova o acesso à Open API,
+no painel de afiliados. Enquanto não existirem, o app funciona igual; assim
+que entrarem, colar o link passa a trazer nome, preço, foto e comissão
+direto da Shopee, sem mais nada para configurar.
 
 ## Endereços
 

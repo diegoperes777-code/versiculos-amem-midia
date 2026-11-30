@@ -494,16 +494,122 @@ const CAMPOS_CATEGORIA = {
 };
 
 /* ----------------------------------------------------------------------
+   API oficial de Afiliados da Shopee.
+   Só entra em ação quando as duas chaves existirem em
+   Settings > Variables and Secrets:  SHOPEE_APP_ID  e  SHOPEE_SECRET.
+   Sem elas, nada muda e o app segue como está hoje.
+   ---------------------------------------------------------------------- */
+
+const SHOPEE_API = "https://open-api.affiliate.shopee.com.br/graphql";
+const UA_ROBO = "Mozilla/5.0 (compatible; GarimpoBot/1.0; +https://garimpo.diegoperes777.workers.dev)";
+
+function credShopee(env) {
+  return {
+    appId: String((env && env.SHOPEE_APP_ID) || ""),
+    secret: String((env && env.SHOPEE_SECRET) || ""),
+  };
+}
+
+async function sha256hex(txt) {
+  const dados = new TextEncoder().encode(txt);
+  const resumo = await crypto.subtle.digest("SHA-256", dados);
+  return Array.from(new Uint8Array(resumo)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function shopeeGraphQL(env, query) {
+  const { appId, secret } = credShopee(env);
+  if (!appId || !secret) return { erro: "sem credenciais" };
+  /* o corpo assinado tem de ser idêntico ao corpo enviado, byte por byte */
+  const corpo = JSON.stringify({ query });
+  const ts = Math.floor(Date.now() / 1000);
+  const assinatura = await sha256hex(appId + ts + corpo + secret);
+  try {
+    const r = await fetch(SHOPEE_API, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "SHA256 Credential=" + appId + ", Timestamp=" + ts + ", Signature=" + assinatura,
+      },
+      body: corpo,
+    });
+    return await r.json();
+  } catch (e) {
+    return { erro: String((e && e.message) || e) };
+  }
+}
+
+/* campos que a gente pede; se a Shopee recusar algum, ele sai e a
+   consulta é refeita, em vez de a importação inteira falhar */
+const CAMPOS_SHOPEE = [
+  "itemId", "productName", "imageUrl", "price", "priceMin",
+  "commissionRate", "offerLink", "productLink", "shopName", "ratingStar", "sales",
+];
+
+async function buscarProdutoShopee(env, itemId) {
+  let campos = CAMPOS_SHOPEE.slice();
+  for (let tentativa = 0; tentativa < 5; tentativa++) {
+    const query = "query{productOfferV2(itemId:" + Number(itemId) + "){nodes{" + campos.join(" ") + "}}}";
+    const j = await shopeeGraphQL(env, query);
+    const nos = j && j.data && j.data.productOfferV2 && j.data.productOfferV2.nodes;
+    if (Array.isArray(nos)) return nos[0] || null;
+    const texto = JSON.stringify((j && (j.errors || j.erro)) || "");
+    const m = texto.match(/Cannot query field [\\"']+([A-Za-z0-9_]+)/);
+    if (m && campos.indexOf(m[1]) >= 0 && campos.length > 2) {
+      campos = campos.filter((c) => c !== m[1]);
+      continue;
+    }
+    return null;
+  }
+  return null;
+}
+
+/* o link curto esconde os números do produto; seguir o redirecionamento revela */
+async function idsDoLinkShopee(link) {
+  let alvo = link;
+  try {
+    const r = await fetch(link, { redirect: "follow", headers: { "user-agent": UA_ROBO } });
+    alvo = r.url || link;
+  } catch {}
+  let m = alvo.match(/-i\.(\d+)\.(\d+)/);
+  if (m) return { shopId: m[1], itemId: m[2] };
+  m = alvo.match(/\/(\d{5,})\/(\d{5,})/);
+  if (m) return { shopId: m[1], itemId: m[2] };
+  return null;
+}
+
+/* ----------------------------------------------------------------------
    Puxar os dados direto da página do produto.
    A loja é quem responde: o que ela não disser fica em branco, nunca
    é inventado aqui.
    ---------------------------------------------------------------------- */
 
-async function importarDoLink(link) {
-  const r = { ok: false, nome: "", imagem: "", preco: "", loja: "", aviso: "" };
+async function importarDoLink(link, env) {
+  const r = { ok: false, nome: "", imagem: "", preco: "", loja: "", comissao: "", via: "", aviso: "" };
   const a = analisarLink(link, "");
   if (!a.ok) { r.aviso = a.aviso; return r; }
   r.loja = a.loja;
+
+  /* caminho bom: a própria Shopee responde, com dado oficial */
+  if (r.loja === "shopee") {
+    const cred = credShopee(env);
+    if (cred.appId && cred.secret) {
+      const ids = await idsDoLinkShopee(link);
+      if (ids) {
+        const n = await buscarProdutoShopee(env, ids.itemId);
+        if (n) {
+          r.nome = limparNome(n.productName || "");
+          r.imagem = n.imageUrl || "";
+          r.preco = limparPreco(n.price || n.priceMin || "");
+          r.comissao = n.commissionRate ? String(n.commissionRate) : "";
+          r.via = "API oficial da Shopee";
+          r.ok = !!(r.nome || r.preco || r.imagem);
+          if (r.ok) return r;
+        }
+      }
+      r.aviso = "A API da Shopee não encontrou esse produto. Confira se as chaves estão certas ou preencha à mão.";
+      return r;
+    }
+  }
 
   let html = "";
   try {
@@ -1404,7 +1510,7 @@ async function handleApi(p, url, request, env, ctx) {
       tarefas: precisaDeMim(e),
       comissoes: { total: resumoComissoes(e, 0), mes: resumoComissoes(e, 30), pedidos: e.pedidos.length },
       cliques: { por_canal: cliquesPorCanal(e), por_categoria: cliquesPorCategoria(e) },
-      conexoes: statusConexoes(e, !!seg(env).token),
+      conexoes: statusConexoes(e, !!seg(env).token, !!(credShopee(env).appId && credShopee(env).secret)),
       log: e.log.slice(-40).reverse(),
       agora: epochParaLocalInput(agora()),
       fuso: FUSO_NOME,
@@ -1446,7 +1552,7 @@ async function handleApi(p, url, request, env, ctx) {
   }
 
   if (p === "/api/importar") {
-    const r = await importarDoLink((corpo.link || "").trim());
+    const r = await importarDoLink((corpo.link || "").trim(), env);
     return jsonOk(r);
   }
 
@@ -1585,7 +1691,7 @@ async function mandarPreviaTelegram(env, e, c, o) {
 }
 
 /* ---------- central de conexões: o que de fato funciona ---------- */
-function statusConexoes(e, temToken) {
+function statusConexoes(e, temToken, temShopee) {
   const tgOk = !!(e.conexoes.telegram && e.conexoes.telegram.validado_em);
   const F = (v) => v;
   return [
@@ -1605,9 +1711,16 @@ function statusConexoes(e, temToken) {
     },
     {
       id: "shopee", nome: "Shopee Afiliados", via: "Painel oficial de afiliados",
-      estado: "link colado",
-      funcoes: { consulta: "credencial", links: "manual", materiais: "credencial", publicar: "na", agendar: "na", metricas: "csv" },
-      obs: "A API de afiliados exige aprovação. Até lá: gere o link no painel da Shopee e cole aqui — os parâmetros são preservados. Comissões entram por CSV.",
+      estado: temShopee ? "API ligada" : "link colado",
+      funcoes: {
+        consulta: temShopee ? "ok" : "credencial",
+        links: "manual",
+        materiais: temShopee ? "ok" : "credencial",
+        publicar: "na", agendar: "na", metricas: "csv",
+      },
+      obs: temShopee
+        ? "Chaves da API no ar: colar o link já traz nome, preço, foto e comissão da própria Shopee."
+        : "A API de afiliados exige aprovação. Até lá: gere o link no painel da Shopee e cole aqui — os parâmetros são preservados. Quando as chaves SHOPEE_APP_ID e SHOPEE_SECRET entrarem, isso vira automático sozinho.",
     },
     {
       id: "mercadolivre", nome: "Mercado Livre Afiliados", via: "Painel oficial de afiliados",
@@ -2040,6 +2153,8 @@ function ligarOfertas(){
       if(r.imagem&&!el("f_img").value){el("f_img").value=r.imagem;veio.push("foto");}
       if(r.loja&&el("f_loja"))el("f_loja").value=r.loja;
       var msg=[];
+      if(r.via)msg.push("Veio da "+r.via+".");
+      if(r.comissao)msg.push("Comissão informada: "+r.comissao+".");
       if(veio.length)msg.push("Preenchi: "+veio.join(", ")+". Confira na página do produto antes de salvar.");
       else if(r.ok)msg.push("A loja respondeu, mas os campos já estavam preenchidos — não sobrescrevi nada.");
       if(r.aviso)msg.push(r.aviso);
