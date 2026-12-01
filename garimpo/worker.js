@@ -1130,6 +1130,29 @@ function pecaTelegram(o, origem, config) {
   return l.join("\n");
 }
 
+/* A mesma peça do Telegram, sem a marcação dele e com o link no corpo,
+   porque fora do Telegram o link não cabe num botão. É isso que faz o
+   post sair igual em todo canto. */
+function pecaPadrao(o, origem, canal) {
+  const l = [];
+  l.push("🛒 " + o.nome);
+  if (o.beneficio) l.push(o.beneficio);
+  const det = detalhesTexto(o, 3);
+  if (det.length) l.push(det.join(" · "));
+  if (temDescontoVerificavel(o)) {
+    l.push(`De ${precoBonito(o.preco_ref)} por ${precoBonito(o.preco)} (−${descontoPct(o)}%)`);
+    l.push(`Preço de referência: ${o.preco_ref_fonte}`);
+  } else {
+    l.push(`Preço conferido: ${precoBonito(o.preco)}`);
+  }
+  l.push(`Loja: ${LOJAS[o.loja] ? LOJAS[o.loja].nome : "loja"} · conferido em ${carimbo(o.consultado_em)}`);
+  l.push("");
+  l.push(linkPublicavel(origem, o, canal));
+  l.push("");
+  l.push(AVISO_AFILIADA);
+  return l.join("\n");
+}
+
 function pecaWhatsapp(o) {
   const l = [`*${o.nome}*`];
   if (o.beneficio) l.push(o.beneficio);
@@ -1222,10 +1245,10 @@ function montarCampanha(e, oferta, canais, origem) {
     criado_em: agora(),
     pecas: {
       telegram: { texto: pecaTelegram(oferta, origem, e.config) },
-      whatsapp: { texto: pecaWhatsapp(oferta) },
+      whatsapp: { texto: pecaPadrao(oferta, origem, "whatsapp"), lista: pecaWhatsapp(oferta) },
       vitrine: { texto: pecaVitrine(oferta) },
-      tiktok: roteiroTikTok(oferta),
-      instagram: pecaInstagram(oferta),
+      tiktok: { ...roteiroTikTok(oferta), legenda: pecaPadrao(oferta, origem, "tiktok") + "\n\n" + roteiroTikTok(oferta).hashtags },
+      instagram: { ...pecaInstagram(oferta), legenda: pecaPadrao(oferta, origem, "instagram") },
     },
     agenda: [],
     resultados: {},
@@ -2689,7 +2712,8 @@ h1 span{color:#ee4d2d}
 .passo .b+.b,.passo .acoes{margin-top:8px}
 .passo .aviso{margin-top:0;margin-bottom:10px}
 .canalpend{display:flex;gap:10px;align-items:center;margin-top:10px;font-size:13px}
-.canalpend .b{flex:0 0 auto;margin:0;width:auto;padding:8px 14px;font-size:13px}
+.canalpend .b{flex:0 0 auto;margin:0;width:auto;padding:8px 12px;font-size:13px}
+.canalpend b{font-size:14px}
 .sub2{color:#6b6b70}
 details.tudo{margin-top:12px;border-top:1px solid #f1f1f3;padding-top:10px}
 details.tudo>summary{font-weight:600}
@@ -3075,6 +3099,16 @@ function ligarImportacao(){
   botao.onclick=function(){agendar(true);};
 }
 function ligarOfertas(){
+  var gb=el("garimpar");
+  if(gb)gb.onclick=function(){
+    this.disabled=true;this.textContent="Garimpando na Shopee...";
+    garimpoResultado=null;
+    api("/api/garimpar",{}).then(function(r){
+      garimpoResultado=textoGarimpo(r);
+      return carregar();
+    });
+  };
+
   if(el("nova"))el("nova").onclick=function(){abrirForm=true;editando=null;rascunho=null;detalhesPuxados={};pintar();};
   if(el("f_cancelar"))el("f_cancelar").onclick=function(){abrirForm=false;editando=null;rascunho=null;pintar();};
   if(el("f_cat"))el("f_cat").onchange=function(){
@@ -3245,6 +3279,49 @@ function ligarMarca(){
   var t=el("iratarefas");
   if(t)t.onclick=function(){view="inicio";pintar();window.scrollTo(0,0);};
 }
+function legendaDoCanal(c,canal){
+  if(canal==="whatsapp")return c.pecas.whatsapp.texto;
+  if(canal==="tiktok")return c.pecas.tiktok.legenda;
+  return c.pecas.instagram.legenda;
+}
+function fotoDaCampanha(c){
+  var o=S.ofertas.filter(function(x){return x.id===c.oferta_id;})[0];
+  return o&&o.imagem?o.imagem:"";
+}
+/* um toque por rede: o WhatsApp abre direto com o texto; nas outras
+   o celular abre a folha de compartilhar já com a foto e a legenda */
+function postarNoCanal(id,canal,bt){
+  var c=acharCamp(id);
+  if(!c)return;
+  var texto=legendaDoCanal(c,canal);
+  if(canal==="whatsapp"){
+    window.open("https://wa.me/?text="+encodeURIComponent(texto),"_blank");
+    return;
+  }
+  var foto=fotoDaCampanha(c);
+  var orig=bt.textContent;
+  bt.disabled=true;bt.textContent="Preparando...";
+  function soTexto(){
+    copiar(texto,bt);
+    bt.disabled=false;bt.textContent=orig;
+    alert("Legenda copiada. A foto está no cartão da oferta: segure nela para salvar, abra o "+nomeCanal(canal)+" e cole a legenda.");
+  }
+  if(!foto||!navigator.share){soTexto();return;}
+  fetch("/foto?u="+encodeURIComponent(foto)).then(function(r){
+    if(!r.ok)throw new Error("foto");
+    return r.blob();
+  }).then(function(b){
+    var arq=new File([b],"garimpo.jpg",{type:b.type||"image/jpeg"});
+    if(navigator.canShare&&!navigator.canShare({files:[arq]}))throw new Error("sem arquivo");
+    if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(texto).catch(function(){});
+    return navigator.share({files:[arq],text:texto});
+  }).then(function(){
+    bt.disabled=false;bt.textContent=orig;
+  }).catch(function(err){
+    if(err&&err.name==="AbortError"){bt.disabled=false;bt.textContent=orig;return;}
+    soTexto();
+  });
+}
 function textoGarimpo(r){
   if(!r||r.erro&&!r.cadastradas)
     return {ruim:true,texto:"A Shopee não respondeu o que eu esperava: "+((r&&r.erro)||"sem resposta")};
@@ -3308,10 +3385,10 @@ function cartaoCampanha(c){
         o+='<div class="acoes"><button class="b linha2 sec" data-story="'+c.id+'">Baixar Story</button>'+
            '<button class="b linha2 sec" data-cp="tg|'+c.id+'">Copiar texto</button></div>';
         o+=faltam.map(function(x){
-          var r=res[x];
           return '<div class="canalpend"><div class="cresce"><b>'+nomeCanal(x)+'</b>'+
-            (r&&r.link?' · <a href="'+h(r.link)+'" target="_blank">abrir o link</a>':' · <span class="sub2">link sai ao aprovar</span>')+
-            '</div><button class="b linha2" data-ok="'+c.id+'|'+x+'">Já postei</button></div>';
+            '<div class="sub2">foto, descrição e link, igual ao Telegram</div></div>'+
+            '<button class="b linha2" data-abrir="'+c.id+'|'+x+'">Postar</button>'+
+            '<button class="b linha2 sec" data-ok="'+c.id+'|'+x+'">Já postei</button></div>';
         }).join("");
       }else if(!falhou.length){
         o+='<p class="frase">Nada pendente aqui.</p>';
@@ -3344,8 +3421,14 @@ function cartaoCampanha(c){
     o+='<pre>'+h("REELS\\n"+c.pecas.instagram.reels.roteiro.join("\\n")+"\\n\\nCENAS\\n"+c.pecas.instagram.reels.cenas.join("\\n")+"\\n\\nSTORIES\\n"+c.pecas.instagram.stories.join("\\n")+"\\n\\nCARROSSEL\\n"+c.pecas.instagram.carrossel.join("\\n")+"\\n\\nLEGENDA\\n"+c.pecas.instagram.legenda)+'</pre>';
     o+='<button class="b linha2 sec" data-cp="ig|'+c.id+'" style="margin-top:6px">Copiar legenda</button></details>';
 
-    o+='<details><summary>WhatsApp e vitrine</summary><pre>'+h(c.pecas.whatsapp.texto+"\\n\\nVITRINE: "+c.pecas.vitrine.texto)+'</pre>'+
-       '<button class="b linha2 sec" data-cp="wa|'+c.id+'" style="margin-top:6px">Copiar WhatsApp</button></details>';
+    o+='<details><summary>WhatsApp e vitrine</summary>'+
+       '<h3>Para status, canal ou grupo</h3><pre>'+h(c.pecas.whatsapp.texto)+'</pre>'+
+       '<button class="b linha2 sec" data-cp="wa|'+c.id+'" style="margin-top:6px">Copiar</button>'+
+       '<h3>Para lista de transmissão</h3>'+
+       '<p class="sub">Esta leva a saída "responda SAIR", que quem recebe por lista precisa ter.</p>'+
+       '<pre>'+h(c.pecas.whatsapp.lista||c.pecas.whatsapp.texto)+'</pre>'+
+       '<button class="b linha2 sec" data-cp="wal|'+c.id+'" style="margin-top:6px">Copiar</button>'+
+       '<h3>Vitrine</h3><pre>'+h(c.pecas.vitrine.texto)+'</pre></details>';
 
     if(c.status==="rascunho"||c.status==="aprovada"){
       o+='<h3>Mais opções</h3>';
@@ -3356,14 +3439,10 @@ function cartaoCampanha(c){
     return o;
 }
 function ligarCampanhas(){
-  var gb=el("garimpar");
-  if(gb)gb.onclick=function(){
-    this.disabled=true;this.textContent="Garimpando na Shopee...";
-    garimpoResultado=null;
-    api("/api/garimpar",{}).then(function(r){
-      garimpoResultado=textoGarimpo(r);
-      return carregar();
-    });
+  var abs=document.querySelectorAll("[data-abrir]");
+  for(var z=0;z<abs.length;z++)abs[z].onclick=function(){
+    var pr=this.getAttribute("data-abrir").split("|");
+    postarNoCanal(pr[0],pr[1],this);
   };
   var cps=document.querySelectorAll("[data-cp]");
   for(var i=0;i<cps.length;i++)cps[i].onclick=function(){
@@ -3372,6 +3451,7 @@ function ligarCampanhas(){
     if(p[0]==="tt")t=c.pecas.tiktok.legendas.join("\\n")+"\\n\\n"+c.pecas.tiktok.cenas.join("\\n")+"\\n\\n"+c.pecas.tiktok.chamada+"\\n"+c.pecas.tiktok.hashtags;
     if(p[0]==="ig")t=c.pecas.instagram.legenda;
     if(p[0]==="wa")t=c.pecas.whatsapp.texto;
+    if(p[0]==="wal")t=c.pecas.whatsapp.lista||c.pecas.whatsapp.texto;
     copiar(t,this);
   };
   var aps=document.querySelectorAll("[data-ap]");
