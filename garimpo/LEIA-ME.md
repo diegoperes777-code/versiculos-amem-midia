@@ -31,6 +31,17 @@ direto da Shopee, sem mais nada para configurar.
 - Vitrine de uma categoria (link da bio): `/c/artigos-cristaos`
 - Painel no celular: `/app?k=SUA_SENHA`
 - Religar o bot depois de mudar algo: `/setup?key=SUA_SENHA`
+- Para o Google: `/sitemap.xml` e `/robots.txt` (gerados sozinhos)
+
+## Visual
+
+A vitrine, a página de cada oferta e o painel seguem o mesmo visual:
+fontes Outfit e Inter, laranja da marca e **modo escuro automático** quando
+o celular está no escuro. A vitrine mostra os produtos em grade, com o
+achado do dia em destaque; cada oferta tem dados estruturados (Google
+mostra preço) e sugestões de outras ofertas. O painel tem navegação
+embaixo (Marca, Início, Ofertas, Campanhas e Mais), indicadores na tela
+de Início e busca e filtros em Ofertas.
 
 ## Comandos do bot
 
