@@ -390,6 +390,213 @@ async function handleSetup(url, env) {
 }
 
 /* =======================================================================
+   ROBÔ 8 — GARIMPEIRO
+   Vasculha a API de afiliados da Shopee, pontua o que achou e cadastra
+   as melhores como rascunho. Nada vai ao ar sozinho: o benefício é seu
+   para escrever e a aprovação é sua para dar.
+   ======================================================================= */
+
+const GARIMPO_PADRAO = {
+  ativo: true,
+  por_rodada: 6,
+  min_comissao: 4,
+  min_vendas: 30,
+  min_nota: 4.3,
+  preco_max: 0,
+  hora: "08:00",
+  ultima_rodada: "",
+  buscas: [
+    { termo: "bíblia sagrada", categoria: "artigos-cristaos" },
+    { termo: "camiseta cristã", categoria: "artigos-cristaos" },
+    { termo: "utensílios de cozinha", categoria: "casa-cozinha" },
+    { termo: "organizador para casa", categoria: "casa-cozinha" },
+    { termo: "acessórios femininos", categoria: "moda-acessorios" },
+    { termo: "material escolar", categoria: "papelaria-educacao" },
+  ],
+};
+
+function cfgGarimpo(e) {
+  const c = { ...GARIMPO_PADRAO, ...(e.config.garimpo || {}) };
+  if (!Array.isArray(c.buscas) || !c.buscas.length) c.buscas = GARIMPO_PADRAO.buscas;
+  return c;
+}
+
+function primeiroErro(j) {
+  if (!j) return "sem resposta";
+  if (j.erro) return String(j.erro);
+  if (Array.isArray(j.errors) && j.errors.length) {
+    const m = j.errors[0];
+    return String((m && (m.message || m.extensions && m.extensions.message)) || JSON.stringify(m));
+  }
+  return "";
+}
+
+const CAMPOS_BUSCA = [
+  "itemId", "productName", "imageUrl", "price", "priceMin", "priceMax",
+  "priceDiscountRate", "commissionRate", "commission", "sales", "ratingStar",
+  "offerLink", "productLink", "shopName",
+];
+
+/* pede uma leva por palavra-chave; se a Shopee recusar um campo ou um
+   argumento, tira só ele e repete, em vez de a busca inteira falhar */
+async function buscarOfertasShopee(env, termo, limite) {
+  let campos = CAMPOS_BUSCA.slice();
+  let args = ['keyword:"' + String(termo).replace(/["\\]/g, "") + '"', "sortType:2", "limit:" + Number(limite || 20), "page:1"];
+  for (let tentativa = 0; tentativa < 8; tentativa++) {
+    const query = "query{productOfferV2(" + args.join(",") + "){nodes{" + campos.join(" ") + "}}}";
+    const j = await shopeeGraphQL(env, query);
+    const nos = j && j.data && j.data.productOfferV2 && j.data.productOfferV2.nodes;
+    if (Array.isArray(nos)) return { nodes: nos, campos };
+    const msg = primeiroErro(j);
+    const mc = /Cannot query field ["'`]?([A-Za-z_]+)/.exec(msg);
+    if (mc && campos.indexOf(mc[1]) >= 0 && campos.length > 3) {
+      campos = campos.filter((c) => c !== mc[1]);
+      continue;
+    }
+    const ma = /argument ["'`]?([A-Za-z_]+)/.exec(msg);
+    if (ma) {
+      const antes = args.length;
+      args = args.filter((a) => a.indexOf(ma[1] + ":") !== 0);
+      if (args.length < antes && args.length) continue;
+    }
+    return { erro: msg || "a Shopee respondeu de um jeito que não reconheço" };
+  }
+  return { erro: "a Shopee recusou a consulta depois de várias tentativas" };
+}
+
+/* comissão pode vir 0,12 ou 12: normaliza para porcentagem */
+function pctComissao(v) {
+  const n = Number(v || 0);
+  if (!isFinite(n) || n <= 0) return 0;
+  return n <= 1 ? n * 100 : n;
+}
+
+/* a nota é só das coisas que a Shopee publicou: nada é inventado aqui */
+function pontuarGarimpo(n, cfg) {
+  const com = pctComissao(n.commissionRate);
+  const vendas = Number(n.sales || 0);
+  const nota = Number(n.ratingStar || 0);
+  const preco = Number(n.price || n.priceMin || 0);
+  const desconto = pctComissao(n.priceDiscountRate);
+
+  const faltas = [];
+  if (com < cfg.min_comissao) faltas.push("comissão de " + com.toFixed(1) + "% abaixo de " + cfg.min_comissao + "%");
+  if (vendas < cfg.min_vendas) faltas.push(vendas + " vendas, abaixo de " + cfg.min_vendas);
+  if (nota && nota < cfg.min_nota) faltas.push("nota " + nota.toFixed(1) + ", abaixo de " + cfg.min_nota);
+  if (cfg.preco_max > 0 && preco > cfg.preco_max) faltas.push("preço acima do teto");
+  if (faltas.length) return { passou: false, faltas };
+
+  const pontos = com * 2 + Math.log10(vendas + 1) * 12 + (nota ? (nota - 4) * 20 : 0) + desconto * 0.3;
+  const motivos = ["comissão de " + com.toFixed(1) + "%"];
+  if (vendas) motivos.push(vendas + " vendas");
+  if (nota) motivos.push("nota " + nota.toFixed(1));
+  if (desconto >= 5) motivos.push(desconto.toFixed(0) + "% de desconto segundo a Shopee");
+  return { passou: true, pontos, motivos, com, vendas, nota, preco };
+}
+
+function jaTenho(e, n) {
+  const id = String(n.itemId || "");
+  const link = String(n.offerLink || n.productLink || "");
+  return e.ofertas.some((o) =>
+    (id && String((o.detalhes || {}).item_id || "") === id) ||
+    (link && (o.link === link))
+  );
+}
+
+function reais(v) {
+  const n = Number(v || 0);
+  if (!isFinite(n) || n <= 0) return "";
+  return n.toFixed(2).replace(".", ",");
+}
+
+async function rodarGarimpeiro(env, e, forcado) {
+  const { appId, secret } = credShopee(env);
+  if (!appId || !secret) {
+    return { ok: false, erro: "faltam SHOPEE_APP_ID e SHOPEE_SECRET nas variáveis do Worker" };
+  }
+  const cfg = cfgGarimpo(e);
+  if (!cfg.ativo && !forcado) return { ok: false, erro: "o garimpeiro está desligado em Ajustes" };
+
+  const candidatas = [];
+  const recusadas = [];
+  const erros = [];
+  let vistas = 0;
+
+  for (const b of cfg.buscas.slice(0, 8)) {
+    const r = await buscarOfertasShopee(env, b.termo, 20);
+    if (r.erro) { erros.push(b.termo + ": " + r.erro); continue; }
+    for (const n of r.nodes || []) {
+      vistas++;
+      if (jaTenho(e, n)) continue;
+      const p = pontuarGarimpo(n, cfg);
+      if (!p.passou) { recusadas.push({ nome: n.productName, faltas: p.faltas }); continue; }
+      candidatas.push({ no: n, busca: b, ...p });
+    }
+  }
+
+  if (!candidatas.length) {
+    return {
+      ok: erros.length === 0,
+      vistas, achadas: 0, cadastradas: 0,
+      erro: erros.length ? erros[0] : "",
+      erros,
+      recusadas: recusadas.length,
+    };
+  }
+
+  candidatas.sort((a, b) => b.pontos - a.pontos);
+  const escolhidas = candidatas.slice(0, Math.max(1, Number(cfg.por_rodada) || 6));
+
+  for (const c of escolhidas) {
+    const n = c.no;
+    const link = String(n.offerLink || n.productLink || "");
+    const o = {
+      id: novoId(),
+      criado_em: agora(),
+      status: "rascunho",
+      na_vitrine: false,
+      nome: String(n.productName || "").trim(),
+      preco: reais(n.price || n.priceMin),
+      preco_ref: "",
+      preco_ref_fonte: "",
+      link,
+      /* veio da API oficial de afiliados: o link já é o seu */
+      link_confirmado: !!n.offerLink,
+      imagem: String(n.imageUrl || "").trim(),
+      loja: "shopee",
+      categoria: c.busca.categoria || "",
+      beneficio: "",
+      problema: "",
+      fonte: 'garimpeiro: busca "' + c.busca.termo + '" na API de afiliados da Shopee',
+      consultado_em: agora(),
+      garimpada_em: agora(),
+      garimpo_motivos: c.motivos,
+      detalhes: {
+        item_id: String(n.itemId || ""),
+        vendas: c.vendas || 0,
+        nota: c.nota || 0,
+        comissao_pct: Number(c.com.toFixed(1)),
+        loja_shopee: String(n.shopName || ""),
+      },
+    };
+    e.ofertas.unshift(o);
+    registrar(e, "garimpada", `${o.nome} garimpada na Shopee (${c.motivos.join(", ")}).`);
+  }
+
+  cfg.ultima_rodada = dataLocalISO();
+  e.config.garimpo = cfg;
+  await gravar(env, e);
+  return {
+    ok: true,
+    vistas,
+    achadas: candidatas.length,
+    cadastradas: escolhidas.length,
+    recusadas: recusadas.length,
+    erros,
+  };
+}
+
+/* =======================================================================
    ROBÔ 1 — OFERTAS
    Aceita links colados, registra fonte e horário da consulta e só
    anuncia desconto quando existe preço de referência verificável.
@@ -1397,6 +1604,19 @@ async function rotinaSupervisor(env) {
   if (e._sem_kv) return;
   let mudou = false;
 
+  /* uma garimpada por dia, antes da hora de postar */
+  const g = cfgGarimpo(e);
+  const { appId: gAppId } = credShopee(env);
+  if (g.ativo && gAppId && g.ultima_rodada !== dataLocalISO() && horaLocal() >= (g.hora || "08:00")) {
+    try {
+      const r = await rodarGarimpeiro(env, e, false);
+      if (r && r.ok) return;   /* o garimpeiro já gravou o estado */
+    } catch (erro) {
+      registrar(e, "garimpada", "A garimpada do dia falhou: " + String((erro && erro.message) || erro));
+      mudou = true;
+    }
+  }
+
   /* tira da vitrine o que venceu */
   for (const o of e.ofertas) {
     if (o.status === "ativa" && o.validade && o.validade < agora() - 86400000) {
@@ -1899,6 +2119,10 @@ async function handleApi(p, url, request, env, ctx) {
     await gravar(env, e);
     const r = await processarFila(env);
     return jsonOk({ ok: true, ...r });
+  }
+  if (p === "/api/garimpar") {
+    const r = await rodarGarimpeiro(env, e, true);
+    return jsonOk(r);
   }
   if (p === "/api/fila/antecipar") {
     const f = e.fila.find((x) => x.id === corpo.id);
@@ -2436,6 +2660,9 @@ details.tudo>summary{font-weight:600}
 .rede b{display:block;font-size:15px}
 .rede .sub{margin-top:2px}
 .rede .seta{color:#c6c6cc;font-size:22px;line-height:1;flex:0 0 auto}
+textarea{width:100%;box-sizing:border-box;border:1px solid #e4e4e8;border-radius:10px;padding:10px;font:inherit;font-size:14px;margin-top:4px;resize:vertical}
+.achado{background:#eafaef;color:#1c6b34;border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.45;margin-top:10px}
+.tag.gar{background:#fdecd9;color:#8a4b00}
 .marcanome{font-family:'Outfit','Poppins','Segoe UI',system-ui,sans-serif;font-weight:800;letter-spacing:-.02em}
 .tabs{display:flex;gap:6px;overflow-x:auto;padding:12px 0 0;scrollbar-width:none}
 .tabs::-webkit-scrollbar{display:none}
@@ -2501,6 +2728,7 @@ var REDES=[
 ];
 var CANAIS=[["telegram","Telegram"],["vitrine","Vitrine"],["instagram","Instagram"],["tiktok","TikTok"],["whatsapp","WhatsApp"]];
 var MANUAIS={instagram:1,tiktok:1,whatsapp:1};
+var garimpoResultado=null;
 var view="marca", S=null, editando=null, rascunho=null, abrirForm=false, detalhesPuxados={};
 
 var K=new URLSearchParams(location.search).get("k")||"";
@@ -2663,7 +2891,11 @@ function ligarVitrine(){
 function vOfertas(){
   var o="";
   if(abrirForm||editando)o+=formOferta();
-  else o+='<button class="b" id="nova">+ Nova oferta</button>';
+  else{
+    o+='<button class="b" id="nova">+ Nova oferta</button>';
+    o+='<button class="b sec" id="garimpar">Garimpar ofertas na Shopee</button>';
+    if(garimpoResultado)o+='<div class="'+(garimpoResultado.ruim?'aviso':'achado')+'">'+h(garimpoResultado.texto)+'</div>';
+  }
   o+='<div class="card"><h2>Minhas ofertas ('+S.ofertas.length+')</h2>';
   if(!S.ofertas.length)o+='<p class="vazio">Nenhuma oferta ainda. Cadastre a primeira com o link que você gerou no painel da loja.</p>';
   o+=S.ofertas.map(function(x){
@@ -2673,8 +2905,10 @@ function vOfertas(){
         (x.imagem?'<img class="minifoto" src="'+h(x.imagem)+'" alt="">':'<div class="minifoto"></div>')+
         '<div class="cresce"><div class="tit">'+h(x.nome)+'</div>'+
         '<div class="sub">'+h(precoCurto(x.preco))+' · '+h(lojaNome(x.loja))+' · '+x.cliques+' cliques</div>'+
+        (x.garimpo_motivos&&x.garimpo_motivos.length?'<div class="sub">garimpada: '+h(x.garimpo_motivos.join(" · "))+'</div>':'')+
         (p.length?'<div class="mini"><span class="tag no">falta: '+h(p.join(", "))+'</span></div>'
                  :'<div class="mini"><span class="tag ok">pronta</span>'+(x.destaque?'<span class="tag al">achado do dia</span>':'')+'</div>')+
+        (x.garimpada_em?'<div class="mini"><span class="tag gar">vinda do garimpeiro</span></div>':'')+
         '</div></div>'+
       (x.preco_novo?'<div class="aviso">A loja está com '+h(precoCurto(x.preco_novo))+' agora. Sua oferta diz '+h(precoCurto(x.preco))+'.'+
         '<button class="b" data-preco="'+h(x.id)+'" style="margin-top:8px">Aceitar '+h(precoCurto(x.preco_novo))+'</button></div>':'')+
@@ -2966,6 +3200,19 @@ function ligarMarca(){
   var t=el("iratarefas");
   if(t)t.onclick=function(){view="inicio";pintar();window.scrollTo(0,0);};
 }
+function textoGarimpo(r){
+  if(!r||r.erro&&!r.cadastradas)
+    return {ruim:true,texto:"A Shopee não respondeu o que eu esperava: "+((r&&r.erro)||"sem resposta")};
+  if(!r.cadastradas){
+    var t="Olhei "+(r.vistas||0)+" produtos e nenhum passou nos seus critérios";
+    if(r.recusadas)t+=" ("+r.recusadas+" ficaram de fora por comissão, vendas ou nota)";
+    return {ruim:true,texto:t+". Afrouxe os critérios em Ajustes e tente de novo."};
+  }
+  var t="Garimpei "+r.cadastradas+" oferta"+(r.cadastradas>1?"s":"")+" de "+(r.vistas||0)+" produtos olhados. ";
+  t+="Elas entraram como rascunho: falta você escrever o benefício de cada uma e aprovar.";
+  if(r.erros&&r.erros.length)t+=" Uma das buscas falhou: "+r.erros[0];
+  return {ruim:false,texto:t};
+}
 function vCampanhas(){
   var vivas=S.campanhas.filter(function(c){return c.status!=="descartada";});
   if(!vivas.length)return '<div class="card"><h2>Campanhas</h2><p class="vazio">Nenhuma campanha ainda. Em Ofertas, toque em “Campanha” para o robô de criação montar as peças.</p></div>';
@@ -3064,6 +3311,15 @@ function cartaoCampanha(c){
     return o;
 }
 function ligarCampanhas(){
+  var gb=el("garimpar");
+  if(gb)gb.onclick=function(){
+    this.disabled=true;this.textContent="Garimpando na Shopee...";
+    garimpoResultado=null;
+    api("/api/garimpar",{}).then(function(r){
+      garimpoResultado=textoGarimpo(r);
+      return carregar();
+    });
+  };
   var cps=document.querySelectorAll("[data-cp]");
   for(var i=0;i<cps.length;i++)cps[i].onclick=function(){
     var p=this.getAttribute("data-cp").split("|"), c=acharCamp(p[1]), t="";
@@ -3482,6 +3738,23 @@ function vAjustes(){
   }).join("");
   o+='<button class="b" id="a_salvar">Salvar ajustes</button></div>';
 
+  var gz=cfg.garimpo||{};
+  o+='<div class="card"><h2>Robô garimpeiro</h2>';
+  o+='<p class="sub">Vasculha a Shopee uma vez por dia e cadastra as melhores como rascunho. Nada vai ao ar sozinho: o benefício é seu para escrever e a aprovação é sua para dar.</p>';
+  o+='<div class="chk"><input type="checkbox" id="g_ativo"'+(gz.ativo!==false?" checked":"")+'><span>Garimpar sozinho todo dia</span></div>';
+  o+='<div class="dupla"><div><label>Hora da garimpada</label><input type="time" id="g_hora" value="'+h(gz.hora||"08:00")+'"></div>'+
+     '<div><label>Quantas por rodada</label><input type="number" min="1" max="20" id="g_qtd" value="'+h(gz.por_rodada||6)+'"></div></div>';
+  o+='<h3>Só traz se tiver</h3>';
+  o+='<div class="dupla"><div><label>Comissão mínima (%)</label><input type="number" min="0" max="50" step="0.5" id="g_com" value="'+h(gz.min_comissao!==undefined?gz.min_comissao:4)+'"></div>'+
+     '<div><label>Vendas mínimas</label><input type="number" min="0" id="g_vend" value="'+h(gz.min_vendas!==undefined?gz.min_vendas:30)+'"></div></div>';
+  o+='<div class="dupla"><div><label>Nota mínima</label><input type="number" min="0" max="5" step="0.1" id="g_nota" value="'+h(gz.min_nota!==undefined?gz.min_nota:4.3)+'"></div>'+
+     '<div><label>Preço máximo (0 = sem teto)</label><input type="number" min="0" id="g_pmax" value="'+h(gz.preco_max||0)+'"></div></div>';
+  o+='<h3>O que procurar</h3>';
+  o+='<p class="sub">Um por linha, no formato: termo de busca | categoria</p>';
+  o+='<textarea id="g_buscas" rows="7">'+h((gz.buscas||[]).map(function(b){return b.termo+" | "+(b.categoria||"");}).join("\\n"))+'</textarea>';
+  o+='<p class="sub">Categorias que você tem: '+h(S.categorias.map(function(k){return k.slug;}).join(", "))+'</p>';
+  o+='<button class="b" id="g_salvar">Salvar o garimpeiro</button></div>';
+
   o+='<div class="card"><h2>Categorias da vitrine</h2>';
   o+=S.categorias.map(function(c){
     return '<div class="linha"><div class="cresce"><div class="tit">'+h(c.nome)+'</div><div class="sub">/c/'+h(c.slug)+'</div></div>'+
@@ -3506,6 +3779,30 @@ function vAjustes(){
   return o;
 }
 function ligarAjustes(){
+  if(el("g_salvar"))el("g_salvar").onclick=function(){
+    var linhas=(el("g_buscas").value||"").split(/[\\r\\n]+/);
+    var buscas=[];
+    for(var i=0;i<linhas.length;i++){
+      var t=linhas[i].trim();
+      if(!t)continue;
+      var pr=t.split("|");
+      var termo=(pr[0]||"").trim();
+      if(!termo)continue;
+      buscas.push({termo:termo,categoria:(pr[1]||"").trim()});
+    }
+    var g={
+      ativo:el("g_ativo").checked,
+      hora:el("g_hora").value||"08:00",
+      por_rodada:Number(el("g_qtd").value)||6,
+      min_comissao:Number(el("g_com").value)||0,
+      min_vendas:Number(el("g_vend").value)||0,
+      min_nota:Number(el("g_nota").value)||0,
+      preco_max:Number(el("g_pmax").value)||0,
+      buscas:buscas
+    };
+    this.disabled=true;this.textContent="Salvando...";
+    api("/api/config",{config:{garimpo:g}}).then(carregar);
+  };
   if(el("a_salvar"))el("a_salvar").onclick=function(){
     var canais={};
     var cs=document.querySelectorAll("[data-cf]");
