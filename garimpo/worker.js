@@ -3198,7 +3198,7 @@ function separarTexto(t){
   if(corte>8)cand=cand.slice(0,corte);
   /* sem expressão regular aqui de propósito: o texto do app passa por
      uma montagem que come as barras invertidas */
-  var sobras=" -,;:.|\t";
+  var sobras=" -,;:.|";
   while(cand.length&&sobras.indexOf(cand.charAt(cand.length-1))>=0)cand=cand.slice(0,-1);
   while(cand.length&&(cand.charCodeAt(cand.length-1)===8211||cand.charCodeAt(cand.length-1)===8212))cand=cand.slice(0,-1);
   cand=cand.trim();
@@ -3279,6 +3279,21 @@ function ligarMarca(){
   var t=el("iratarefas");
   if(t)t.onclick=function(){view="inicio";pintar();window.scrollTo(0,0);};
 }
+function linkDoCanal(c,canal){
+  /* sem expressão regular de propósito: a montagem da página come as
+     barras invertidas e já quebrou aqui uma vez */
+  var t=legendaDoCanal(c,canal)||"";
+  var i=t.indexOf("/ir/");
+  if(i<0)return "";
+  var ini=t.lastIndexOf("http",i);
+  if(ini<0)return "";
+  var resto=t.slice(ini), fim=resto.length;
+  for(var k=0;k<resto.length;k++){
+    var cc=resto.charCodeAt(k);
+    if(cc===32||cc===10||cc===13||cc===9){fim=k;break;}
+  }
+  return resto.slice(0,fim);
+}
 function legendaDoCanal(c,canal){
   if(canal==="whatsapp")return c.pecas.whatsapp.texto;
   if(canal==="tiktok")return c.pecas.tiktok.legenda;
@@ -3352,8 +3367,11 @@ function blocoDica(){
   t+=(dicaPostagem.copiou
       ?'A legenda já está copiada: toque no campo de legenda do '+h(n)+' e segure para colar.'
       :'Copie a legenda no botão abaixo e cole no campo de legenda do '+h(n)+'.');
+  if(dicaPostagem.canal==="instagram")
+    t+='<br><br>Em legenda do Instagram o endereço não fica clicável. Para virar toque, use o link na figurinha do Stories ou no link da bio — o botão abaixo copia só ele.';
   t+='<div class="acoes"><button class="b linha2 sec" data-dica="'+h(dicaPostagem.id)+'|'+h(dicaPostagem.canal)+'">Copiar a legenda</button>'+
-     '<button class="b linha2 sec" id="fechardica">Fechar</button></div></div>';
+     '<button class="b linha2 sec" data-dicalink="'+h(dicaPostagem.id)+'|'+h(dicaPostagem.canal)+'">Copiar só o link</button></div>'+
+     '<div class="acoes"><button class="b linha2 sec" id="fechardica">Fechar</button></div></div>';
   return t;
 }
 function textoGarimpo(r){
@@ -3423,6 +3441,7 @@ function cartaoCampanha(c){
           return '<div class="canalpend"><div class="cresce"><b>'+nomeCanal(x)+'</b>'+
             '<div class="sub2">foto, descrição e link, igual ao Telegram</div></div>'+
             '<button class="b linha2" data-abrir="'+c.id+'|'+x+'">Postar</button>'+
+            '<button class="b linha2 sec" data-link2="'+c.id+'|'+x+'">Link</button>'+
             '<button class="b linha2 sec" data-ok="'+c.id+'|'+x+'">Já postei</button></div>';
         }).join("");
       }else if(!falhou.length){
@@ -3479,6 +3498,12 @@ function ligarCampanhas(){
     var pr=this.getAttribute("data-dica").split("|");
     var cc=acharCamp(pr[0]);
     if(cc)copiar(legendaDoCanal(cc,pr[1]),this);
+  };
+  var dls=document.querySelectorAll("[data-dicalink],[data-link2]");
+  for(var w=0;w<dls.length;w++)dls[w].onclick=function(){
+    var pr=(this.getAttribute("data-dicalink")||this.getAttribute("data-link2")).split("|");
+    var cc=acharCamp(pr[0]);
+    if(cc)copiar(linkDoCanal(cc,pr[1]),this);
   };
   if(el("fechardica"))el("fechardica").onclick=function(){dicaPostagem=null;pintar();};
   var abs=document.querySelectorAll("[data-abrir]");
