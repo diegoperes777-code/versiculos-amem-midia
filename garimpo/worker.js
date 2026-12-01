@@ -70,8 +70,8 @@ export default {
         return html(renderPainel());
       }
       if (p.startsWith("/api/")) {
-        /* a fila aproveita qualquer visita para andar, mesmo sem cron */
-        if (ctx && ctx.waitUntil) ctx.waitUntil(processarFila(env).catch(() => {}));
+        /* aqui NÃO se roda a fila: aprovar já roda, e rodar de novo em
+           paralelo publicava a mesma peça duas vezes no Telegram */
         return await handleApi(p, url, request, env, ctx);
       }
 
@@ -85,11 +85,9 @@ export default {
 
       /* vitrine por categoria (link da bio): /c/artigos-cristaos */
       if (p.startsWith("/c/")) {
-        if (ctx && ctx.waitUntil) ctx.waitUntil(processarFila(env).catch(() => {}));
         return html(await renderVitrine(env, decodeURIComponent(p.slice(3)), url.searchParams.get("ordem") || ""));
       }
 
-      if (ctx && ctx.waitUntil) ctx.waitUntil(processarFila(env).catch(() => {}));
       return html(await renderVitrine(env, "", url.searchParams.get("ordem") || ""));
     } catch (e) {
       return new Response("Erro: " + (e && e.message ? e.message : e), { status: 500 });
@@ -1280,14 +1278,55 @@ function agendar(e, campanhaId, canal, quando) {
   return item;
 }
 
+/* Eleição entre execuções simultâneas. O KV não tem "escreva só se ninguém
+   escreveu", então cada execução grava o próprio bilhete e relê: se duas
+   gravaram no mesmo instante, só uma relê o bilhete dela e segue. A outra
+   desiste, e o cron pega o item na próxima passada. Atrasar é aceitável;
+   publicar duas vezes no canal não é. */
+async function pegarTravaFila(env) {
+  const t0 = Date.now();
+  let atual = null;
+  try { atual = JSON.parse((await env.DB.get("fila_trava")) || "null"); } catch {}
+  if (atual && atual.ate > t0) return null;
+  const bilhete = novoId() + t0.toString(36);
+  await env.DB.put("fila_trava", JSON.stringify({ bilhete, ate: t0 + 120000 }));
+  let dono = null;
+  try { dono = JSON.parse((await env.DB.get("fila_trava")) || "null"); } catch {}
+  return dono && dono.bilhete === bilhete ? bilhete : null;
+}
+
+async function soltarTravaFila(env, bilhete) {
+  try {
+    const d = JSON.parse((await env.DB.get("fila_trava")) || "null");
+    if (d && d.bilhete === bilhete) await env.DB.put("fila_trava", JSON.stringify({ bilhete: "", ate: 0 }));
+  } catch {}
+}
+
 async function processarFila(env) {
   const e = await ler(env);
   if (e._sem_kv) return { feito: 0, motivo: "KV não ligado" };
   if (e.config.pausa_total) return { feito: 0, motivo: "pausa total ligada" };
 
-  const pendentes = e.fila.filter((f) => f.status === "espera" && f.quando <= agora());
+  /* "enviando" é a reserva de um item: outra execução simultânea não pega ele.
+     Passados 5 minutos, assume-se que aquela execução morreu no meio e o item volta. */
+  const ABANDONADO = 5 * 60000;
+  const pendentes = e.fila.filter((f) =>
+    f.quando <= agora() &&
+    (f.status === "espera" ||
+     (f.status === "enviando" && agora() - (f.enviando_em || 0) > ABANDONADO)));
   if (!pendentes.length) return { feito: 0 };
 
+  const bilhete = await pegarTravaFila(env);
+  if (!bilhete) return { feito: 0, motivo: "outra execução já está publicando" };
+
+  try {
+    return await publicarPendentes(env, e, pendentes);
+  } finally {
+    await soltarTravaFila(env, bilhete);
+  }
+}
+
+async function publicarPendentes(env, e, pendentes) {
   let feito = 0, mudou = false;
   for (const item of pendentes) {
     const c = e.campanhas.find((x) => x.id === item.campanha_id);
@@ -1325,6 +1364,11 @@ async function processarFila(env) {
       item.status = "feito"; mudou = true; continue;
     }
 
+    /* reserva antes de enviar, para duas execuções não publicarem a mesma peça */
+    item.status = "enviando";
+    item.enviando_em = agora();
+    await gravar(env, e);
+
     const r = await publicarCanal(env, e, c, o, item.canal);
     c.resultados[item.canal] = r;
     if (r.status === "publicado" || r.status === "aguardando_voce") {
@@ -1332,9 +1376,10 @@ async function processarFila(env) {
       if (r.status === "publicado") feito++;
     } else {
       item.tentativas++;
-      if (item.tentativas >= 3) { item.status = "erro"; }
-      else { item.quando = agora() + 15 * 60000 * item.tentativas; }
+      item.status = item.tentativas >= 3 ? "erro" : "espera";
+      if (item.status === "espera") item.quando = agora() + 15 * 60000 * item.tentativas;
     }
+    item.enviando_em = 0;
     mudou = true;
   }
 
@@ -3600,7 +3645,7 @@ function vAgenda(){
       '<button class="b linha2 sec perigo" data-rm="'+h(f.id)+'">Tirar da fila</button></div></div>';
   }).join("");
   o+='<button class="b" id="processar">Publicar o que já venceu agora</button>';
-  o+='<div class="aviso">Com o Cron Trigger ligado na Cloudflare, a fila anda a cada 5 minutos mesmo com o app fechado. Sem ele, ela anda quando alguém abre a vitrine ou o painel.</div></div>';
+  o+='<div class="aviso">A fila anda sozinha a cada 5 minutos pelo Cron Trigger da Cloudflare, mesmo com o app fechado. Uma publicação por vez: se duas rodadas caírem juntas, uma espera a próxima passada, para nada sair repetido no canal.</div></div>';
 
   o+='<div class="card"><h2>Registro</h2>';
   o+=(S.log.length?S.log.map(function(l){
