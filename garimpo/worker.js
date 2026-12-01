@@ -1670,6 +1670,20 @@ function importarComissoes(e, texto, loja) {
 }
 
 /* de qual canal veio a venda: o Sub_id que o app põe no link é "garimpo-<canal>" */
+/* onde cada oferta já saiu (fora a vitrine) e quando: é o que separa
+   "pronta" de "publicada" na tela de Ofertas */
+function divulgacaoPorOferta(e) {
+  const m = {};
+  for (const c of e.campanhas) {
+    for (const [canal, r] of Object.entries(c.resultados || {})) {
+      if (canal === "vitrine" || !r || r.status !== "publicado") continue;
+      const d = m[c.oferta_id] || (m[c.oferta_id] = { canais: {}, ultima: 0 });
+      d.canais[canal] = Math.max(d.canais[canal] || 0, r.em || 0);
+      d.ultima = Math.max(d.ultima, r.em || 0);
+    }
+  }
+  return m;
+}
 function canalDoPedido(p) {
   const m = String(p.sub_id || "").match(/garimpo-([a-z]+)/i);
   return m ? m[1].toLowerCase() : "";
@@ -2336,7 +2350,10 @@ async function handleApi(p, url, request, env, ctx) {
       config: e.config,
       categorias: e.categorias,
       campos_categoria: CAMPOS_CATEGORIA,
-      ofertas: e.ofertas.map((o) => ({ ...o, pendencias: ofertaPendencias(o, e), cliques: cliquesDaOferta(e, o.id) })),
+      ofertas: (() => {
+        const div = divulgacaoPorOferta(e);
+        return e.ofertas.map((o) => ({ ...o, pendencias: ofertaPendencias(o, e), cliques: cliquesDaOferta(e, o.id), divulgacao: div[o.id] || null }));
+      })(),
       campanhas: e.campanhas.slice(0, 60),
       fila: e.fila.filter((f) => f.status === "espera" || f.status === "revisar").sort((a, b) => a.quando - b.quando),
       tarefas: precisaDeMim(e),
@@ -3439,6 +3456,34 @@ summary{font-size:13.5px;color:var(--brandink);cursor:pointer;font-weight:600;pa
 .rank .barrinha{height:5px;border-radius:5px;background:var(--chip);margin-top:6px;overflow:hidden}
 .rank .barrinha i{display:block;height:100%;background:var(--brand);border-radius:5px}
 .rank .n{font-family:var(--display);font-weight:700;font-size:17px}
+/* abas de ofertas */
+.abas{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.abas button{border:1px solid var(--line);background:var(--card);border-radius:14px;padding:9px 4px 8px;display:flex;flex-direction:column;align-items:center;gap:2px;position:relative;overflow:hidden}
+.abas button b{font-family:var(--display);font-size:22px;line-height:1.05}
+.abas button span{font-size:11.5px;font-weight:600;color:var(--ink2);white-space:nowrap}
+.abas button:before{content:"";position:absolute;left:0;right:0;top:0;height:3px;background:var(--chip)}
+.abas button.no:before{background:var(--no)}
+.abas button.al:before{background:#e7a33c}
+.abas button.ok:before{background:var(--ok)}
+.abas button.on{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink)}
+.abas button.on.no{background:var(--nosoft)}
+.abas button.on.al{background:var(--alsoft)}
+.abas button.on.ok{background:var(--oksoft)}
+.abas button.on.no b{color:var(--no)}.abas button.on.ok b{color:var(--ok)}.abas button.on.al b{color:var(--al)}
+.nome2{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.estado{margin-top:12px;border-radius:14px;padding:11px 13px;font-size:13px;line-height:1.45;border:1px solid transparent}
+.estado b{display:block;font-size:13.5px;margin-bottom:2px}
+.estado ul{margin:4px 0 0;padding-left:18px}
+.estado .b{margin-top:10px;padding:11px}
+.estado.falta{background:var(--nosoft);color:var(--no)}
+.estado.pronta{background:var(--alsoft);color:var(--al)}
+.estado.pub{background:var(--oksoft);color:var(--ok)}
+.estado.fora{background:var(--chip);color:var(--ink2)}
+.item .rotg{display:none}
+.buscando .item .rotg{display:inline-block}
+.of-falta .rotg{background:var(--nosoft);color:var(--no)}
+.of-prontas .rotg{background:var(--alsoft);color:var(--al)}
+.of-publicadas .rotg{background:var(--oksoft);color:var(--ok)}
 /* filtros e busca */
 .filtros{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;margin:0 -16px;padding:0 16px}
 .filtros::-webkit-scrollbar{display:none}
@@ -3637,7 +3682,9 @@ function pintarPausa(){
   };
 }
 var TITULOS={
-  ofertas:function(){var n=S.ofertas.filter(function(x){return x.status==="ativa";}).length;return ["Ofertas",n+" no ar · "+S.ofertas.length+" no total"];},
+  ofertas:function(){
+    var c={falta:0,publicadas:0};S.ofertas.forEach(function(x){var g=grupoOferta(x);if(c[g]!==undefined)c[g]++;});
+    return ["Ofertas",S.ofertas.length+" no total · "+c.publicadas+" publicada"+(c.publicadas===1?"":"s")+(c.falta?" · "+c.falta+" com algo faltando":"")];},
   campanhas:function(){var n=contaCampanhas();return ["Campanhas",n?n+" esperando um passo seu":"tudo em dia"];},
   agenda:function(){return ["Calendário",S.fila.length+" na fila · hora de "+S.fuso];},
   vitrine:function(){return ["Vitrine","como o cliente vê"];},
@@ -3898,63 +3945,116 @@ function ligarVitrine(){
 }
 
 /* ---------------- ofertas ---------------- */
-function vOfertas(){
-  var o="";
-  if(abrirForm||editando)o+=formOferta();
-  else{
-    o+='<div class="dupla-b"><button class="b" id="nova">+ Nova oferta</button>';
-    o+='<button class="b sec" id="garimpar">Garimpar na Shopee</button></div>';
-    if(garimpoResultado)o+='<div class="'+(garimpoResultado.ruim?'aviso':'achado')+'">'+h(garimpoResultado.texto)+'</div>';
-  }
-  var conta={todas:S.ofertas.length,prontas:0,pend:0,gar:0,dest:0,pausadas:0};
-  S.ofertas.forEach(function(x){var t=estadoOferta(x);for(var k in t)if(t[k])conta[k]++;});
-  if(!abrirForm&&!editando&&S.ofertas.length>3){
-    o+='<label class="procura">'+IC.busca+'<input type="search" id="of_q" placeholder="Buscar nas suas ofertas" autocomplete="off"></label>';
-    o+='<div class="filtros" id="of_f">'+[["todas","Todas"],["prontas","Prontas"],["pend","Com pendência"],["gar","Do garimpeiro"],["dest","Achado do dia"],["pausadas","Fora do ar"]]
-      .filter(function(f){return f[0]==="todas"||conta[f[0]];})
-      .map(function(f){return '<button class="'+(filtroOf===f[0]?"on":"")+'" data-f="'+f[0]+'">'+f[1]+'<i>'+conta[f[0]]+'</i></button>';}).join("")+'</div>';
-  }
-  o+='<div class="card"><h2>Minhas ofertas <span class="tag" id="of_n">'+S.ofertas.length+'</span></h2>';
-  if(!S.ofertas.length)o+='<p class="vazio">Nenhuma oferta ainda. Cadastre a primeira com o link que você gerou no painel da loja.</p>';
-  o+='<p class="vazio" id="of_nada" style="display:none">Nenhuma oferta com esse filtro.</p>';
-  o+=S.ofertas.map(function(x){
-    var p=(x.pendencias||[]), t=estadoOferta(x), cl=[];
-    for(var k in t)if(t[k])cl.push(k);
-    return '<div class="item" data-busca="'+h((x.nome+" "+(x.beneficio||"")+" "+lojaNome(x.loja)).toLowerCase())+'" data-st="todas '+cl.join(" ")+'">'+
-      '<div class="topo">'+
-        (x.imagem?'<img class="minifoto" src="'+h(x.imagem)+'" alt="">':'<div class="minifoto"></div>')+
-        '<div class="cresce"><div class="tit">'+h(x.nome)+'</div>'+
-        '<div class="sub">'+h(precoCurto(x.preco))+' · '+h(lojaNome(x.loja))+' · '+x.cliques+' cliques</div>'+
-        (x.garimpo_motivos&&x.garimpo_motivos.length?'<div class="sub">garimpada: '+h(x.garimpo_motivos.join(" · "))+'</div>':'')+
-        (p.length?'<div class="mini"><span class="tag no">falta: '+h(p.join(", "))+'</span></div>'
-                 :'<div class="mini"><span class="tag ok">pronta</span>'+(x.destaque?'<span class="tag al">achado do dia</span>':'')+'</div>')+
-        (x.garimpada_em?'<div class="mini"><span class="tag gar">vinda do garimpeiro</span></div>':'')+
-        '</div></div>'+
-      (x.preco_novo?'<div class="aviso">A loja está com '+h(precoCurto(x.preco_novo))+' agora. Sua oferta diz '+h(precoCurto(x.preco))+'.'+
-        '<button class="b" data-preco="'+h(x.id)+'" style="margin-top:8px">Aceitar '+h(precoCurto(x.preco_novo))+'</button></div>':'')+
-      '<div class="acoes">'+
-        '<button class="b linha2 sec" data-ed="'+h(x.id)+'">Editar</button>'+
-        '<button class="b linha2" data-camp="'+h(x.id)+'">Campanha</button>'+
-        '<button class="b linha2 sec" data-link="'+h(x.id)+'">Copiar link</button>'+
+/* Ofertas separadas pelo que falta fazer com cada uma:
+   falta algo → pronta (ainda não divulgada) → publicada → fora do ar */
+var ABAS_OF=[
+  ["falta","Falta algo","no","Estas ainda não podem ir ao ar. Toque em Resolver e complete o que falta."],
+  ["prontas","Prontas","al","Tudo certo e já na vitrine, mas ainda não divulgadas nas redes."],
+  ["publicadas","Publicadas","ok","Já saíram nas redes. Divulgue de novo as que dão clique."],
+  ["fora","Fora do ar","","Pausadas ou com a validade vencida. Não aparecem na vitrine."]
+];
+var abaOf=null;
+function grupoOferta(x){
+  if(x.status!=="ativa")return "fora";
+  if((x.pendencias||[]).length)return "falta";
+  if(x.divulgacao&&x.divulgacao.ultima)return "publicadas";
+  return "prontas";
+}
+/* campanha em andamento da oferta: esperando aprovação ou esperando você postar */
+function campanhaDaOferta(id){
+  var cs=S.campanhas.filter(function(c){return c.oferta_id===id&&c.status!=="descartada";});
+  for(var i=0;i<cs.length;i++)if(cs[i].status==="rascunho")return {c:cs[i],tipo:"aprovar"};
+  for(var j=0;j<cs.length;j++){var f=pendentesManuais(cs[j]);if(f.length)return {c:cs[j],tipo:"postar",canais:f};}
+  return null;
+}
+function dataCurta(ms){return quandoTexto(ms);}
+function infoGarimpo(x){
+  var d=x.detalhes||{}, p=[];
+  if(d.comissao_pct)p.push(String(d.comissao_pct).replace(".",",")+"% de comissão");
+  if(d.vendas)p.push(d.vendas+" vendas");
+  if(d.nota)p.push("★ "+String(d.nota).replace(".",","));
+  return p.join(" · ");
+}
+function cartaoOferta(x){
+  var g=grupoOferta(x), p=x.pendencias||[], cp=campanhaDaOferta(x.id), gi=infoGarimpo(x);
+  var rot={falta:"falta algo",prontas:"pronta",publicadas:"publicada",fora:"fora do ar"}[g];
+  var o='<div class="item of-'+g+'" data-g="'+g+'" data-busca="'+h((x.nome+" "+(x.beneficio||"")+" "+lojaNome(x.loja)).toLowerCase())+'">'+
+    '<div class="topo">'+
+      (x.imagem?'<img class="minifoto" src="'+h(x.imagem)+'" alt="" loading="lazy">':'<div class="minifoto"></div>')+
+      '<div class="cresce"><div class="tit nome2">'+h(x.nome)+'</div>'+
+      '<div class="sub">'+h(precoCurto(x.preco))+' · '+h(lojaNome(x.loja))+' · '+x.cliques+' clique'+(x.cliques===1?"":"s")+'</div>'+
+      '<div class="mini"><span class="tag rotg">'+rot+'</span>'+
+        (x.destaque?'<span class="tag al">achado do dia</span>':'')+
+        (x.garimpada_em?'<span class="tag gar">garimpeiro</span>':'')+'</div>'+
+      (gi?'<div class="sub" style="margin-top:6px">'+h(gi)+'</div>':'')+
       '</div></div>';
-  }).join("");
-  o+='</div>';
+
+  if(g==="falta"){
+    o+='<div class="estado falta"><b>Falta para publicar</b><ul>'+p.map(function(t){return '<li>'+h(t)+'</li>';}).join("")+'</ul>'+
+       '<button class="b" data-ed="'+h(x.id)+'">Resolver agora</button></div>';
+  }else if(g==="prontas"){
+    if(cp&&cp.tipo==="aprovar")o+='<div class="estado pronta"><b>Campanha esperando sua aprovação</b>'+
+      '<button class="b" data-vercamp="1">Ver e aprovar</button></div>';
+    else if(cp&&cp.tipo==="postar")o+='<div class="estado pronta"><b>Falta você postar no '+h(cp.canais.map(nomeCanal).join(" e "))+'</b>'+
+      '<button class="b" data-vercamp="1">Postar agora</button></div>';
+    else o+='<div class="estado pronta"><b>Pronta e na vitrine</b>Ainda não foi divulgada nas redes.'+
+      '<button class="b" data-camp="'+h(x.id)+'">Criar campanha</button></div>';
+  }else if(g==="publicadas"){
+    var cn=x.divulgacao.canais, ks=Object.keys(cn).sort(function(a,b){return cn[b]-cn[a];});
+    o+='<div class="estado pub"><b>Publicada</b>'+ks.map(function(k){return h(nomeCanal(k))+' em '+h(dataCurta(cn[k]));}).join(" · ")+
+      (cp?'<div class="sub" style="margin-top:4px">'+(cp.tipo==="aprovar"?"Tem campanha nova esperando aprovação.":"Falta postar no "+h(cp.canais.map(nomeCanal).join(" e "))+".")+'</div>':'')+
+      '</div>';
+  }else{
+    o+='<div class="estado fora"><b>Fora do ar</b>'+(x.status==="vencida"?"A validade do preço venceu. Confira o preço e salve de novo.":"Não aparece na vitrine.")+'</div>';
+  }
+  if(x.preco_novo)o+='<div class="aviso">A loja está com '+h(precoCurto(x.preco_novo))+' agora. Sua oferta diz '+h(precoCurto(x.preco))+'.'+
+    '<button class="b" data-preco="'+h(x.id)+'" style="margin-top:8px">Aceitar '+h(precoCurto(x.preco_novo))+'</button></div>';
+  o+='<div class="acoes">'+
+    (g==="falta"?'':'<button class="b linha2 sec" data-ed="'+h(x.id)+'">Editar</button>')+
+    (g==="publicadas"?'<button class="b linha2" data-camp="'+h(x.id)+'">Divulgar de novo</button>':'')+
+    '<button class="b linha2 sec" data-link="'+h(x.id)+'">Copiar link</button>'+
+  '</div></div>';
   return o;
 }
-function estadoOferta(x){
-  var p=(x.pendencias||[]).length;
-  return {prontas:!p&&x.status==="ativa",pend:!!p,gar:!!x.garimpada_em,dest:!!x.destaque,pausadas:x.status!=="ativa"};
+function vOfertas(){
+  var o="";
+  if(abrirForm||editando)return formOferta();
+  o+='<div class="dupla-b"><button class="b" id="nova">+ Nova oferta</button>';
+  o+='<button class="b sec" id="garimpar">Garimpar na Shopee</button></div>';
+  if(garimpoResultado)o+='<div class="'+(garimpoResultado.ruim?'aviso':'achado')+'">'+h(garimpoResultado.texto)+'</div>';
+  if(!S.ofertas.length)return o+'<div class="card"><p class="vazio">Nenhuma oferta ainda. Cadastre a primeira com o link que você gerou no painel da loja.</p></div>';
+  var conta={falta:0,prontas:0,publicadas:0,fora:0};
+  S.ofertas.forEach(function(x){conta[grupoOferta(x)]++;});
+  if(!abaOf||!conta[abaOf]){
+    abaOf="falta";
+    for(var i=0;i<ABAS_OF.length;i++)if(conta[ABAS_OF[i][0]]){abaOf=ABAS_OF[i][0];break;}
+  }
+  o+='<div class="abas" id="of_abas">'+ABAS_OF.map(function(a){
+    return '<button class="'+(abaOf===a[0]?"on ":"")+a[2]+'" data-aba="'+a[0]+'"><b>'+conta[a[0]]+'</b><span>'+a[1]+'</span></button>';
+  }).join("")+'</div>';
+  o+='<label class="procura">'+IC.busca+'<input type="search" id="of_q" placeholder="Buscar em todas as ofertas" autocomplete="off"></label>';
+  var desc=ABAS_OF.filter(function(a){return a[0]===abaOf;})[0];
+  o+='<div class="card" id="of_lista"><p class="sub" id="of_desc" style="margin:0 0 4px">'+h(desc[3])+'</p>';
+  o+='<p class="vazio" id="of_nada" style="display:none">Nada encontrado com esse nome.</p>';
+  /* dentro de cada aba, primeiro as que mais precisam de você */
+  var ordem=S.ofertas.slice().sort(function(a,b){
+    return (campanhaDaOferta(b.id)?1:0)-(campanhaDaOferta(a.id)?1:0)||(b.cliques||0)-(a.cliques||0)||(b.criado_em||0)-(a.criado_em||0);
+  });
+  o+=ordem.map(cartaoOferta).join("")+'</div>';
+  return o;
 }
 function filtrarOfertas(){
   var q=el("of_q"),t=q?q.value.toLowerCase().trim():"",n=0;
-  var its=document.querySelectorAll(".item[data-st]");
+  var its=document.querySelectorAll(".item[data-g]");
   for(var i=0;i<its.length;i++){
-    var ok=(" "+its[i].getAttribute("data-st")+" ").indexOf(" "+filtroOf+" ")>=0&&(!t||its[i].getAttribute("data-busca").indexOf(t)>=0);
+    /* buscando, procura em todas as abas e mostra a etiqueta de cada uma */
+    var ok=t?its[i].getAttribute("data-busca").indexOf(t)>=0:its[i].getAttribute("data-g")===abaOf;
     its[i].style.display=ok?"":"none";
     if(ok)n++;
   }
-  if(el("of_n"))el("of_n").textContent=n;
-  if(el("of_nada"))el("of_nada").style.display=n||!its.length?"none":"";
+  var l=el("of_lista");if(l)l.className="card"+(t?" buscando":"");
+  if(el("of_desc"))el("of_desc").style.display=t?"none":"";
+  if(el("of_nada"))el("of_nada").style.display=n?"none":"";
 }
 function precoCurto(p){
   var t=precoTexto(p);
@@ -4066,12 +4166,14 @@ function ligarImportacao(){
 }
 function ligarOfertas(){
   if(el("of_q"))el("of_q").oninput=filtrarOfertas;
-  var fs=document.querySelectorAll("#of_f [data-f]");
+  var fs=document.querySelectorAll("#of_abas [data-aba]");
   for(var f2=0;f2<fs.length;f2++)fs[f2].onclick=function(){
-    filtroOf=this.getAttribute("data-f");
-    for(var z=0;z<fs.length;z++)fs[z].className=fs[z]===this?"on":"";
-    filtrarOfertas();
+    abaOf=this.getAttribute("data-aba");
+    if(el("of_q"))el("of_q").value="";
+    pintar();
   };
+  var vcs=document.querySelectorAll("[data-vercamp]");
+  for(var f3=0;f3<vcs.length;f3++)vcs[f3].onclick=function(){irPara("campanhas");};
   filtrarOfertas();
   var gb=el("garimpar");
   if(gb)gb.onclick=function(){
