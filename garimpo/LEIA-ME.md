@@ -31,6 +31,8 @@ direto da Shopee, sem mais nada para configurar.
 - Vitrine de uma categoria (link da bio): `/c/artigos-cristaos`
 - Painel no celular: `/app?k=SUA_SENHA`
 - Religar o bot depois de mudar algo: `/setup?key=SUA_SENHA`
+- Link da bio do Instagram: `/ig` · do TikTok: `/tt` (os cliques de quem
+  chega por eles aparecem separados por rede)
 - Para o Google: `/sitemap.xml` e `/robots.txt` (gerados sozinhos)
 
 ## Visual
@@ -53,3 +55,19 @@ de Início e busca e filtros em Ofertas.
 O Worker `garimpo` está ligado a este repositório pelas Compilações da
 Cloudflare: diretório raiz `garimpo`, branch `main`, comando de implantação
 `npx wrangler deploy`. Cada commit aqui publica sozinho.
+
+## Instagram e TikTok
+
+Postar sozinho nessas redes exige app aprovado pela Meta e pelo TikTok.
+Até lá, o Garimpo faz o resto:
+
+1. Na hora marcada da campanha, o robô manda no seu Telegram privado a
+   foto, a legenda pronta (numa mensagem só dela, para copiar) e o botão
+   que abre o app direto em Campanhas.
+2. No app, cada rede tem o seu botão: **Stories** e **Feed** no Instagram,
+   **Postar foto** no TikTok. Um toque monta a arte (1080x1920 ou
+   1080x1350), abre a rede com ela e deixa copiado o que você vai colar:
+   o link (para a figurinha do Stories) ou a legenda (Feed e TikTok).
+3. As legendas são feitas para cada rede: chamada para o link da bio,
+   hashtags da categoria e aviso de afiliada. Campanhas antigas ganham
+   as legendas novas em "Refazer peças com os dados atuais".

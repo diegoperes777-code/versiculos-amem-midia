@@ -65,6 +65,10 @@ export default {
       if (p === "/icone-512.png") return pngResposta(ICONE_512);
       if (p === "/icone-mask.png") return pngResposta(ICONE_MASK);
       if (p === "/robots.txt") return robots(url.origin);
+      /* link da bio de cada rede: a vitrine passa a saber de onde a pessoa veio */
+      if (p === "/ig" || p === "/tt") {
+        return new Response(null, { status: 302, headers: { location: "/?de=" + (p === "/ig" ? "instagram" : "tiktok"), "cache-control": "no-store" } });
+      }
       if (p === "/sitemap.xml") return await renderSitemap(env, url.origin);
 
       /* painel */
@@ -82,15 +86,15 @@ export default {
 
       /* página própria de cada oferta: /o/<id> */
       if (p.startsWith("/o/")) {
-        return html(await renderOferta(env, decodeURIComponent(p.slice(3))));
+        return html(await renderOferta(env, decodeURIComponent(p.slice(3)), origemVisita(url)));
       }
 
       /* vitrine por categoria (link da bio): /c/artigos-cristaos */
       if (p.startsWith("/c/")) {
-        return html(await renderVitrine(env, decodeURIComponent(p.slice(3)), url.searchParams.get("ordem") || ""));
+        return html(await renderVitrine(env, decodeURIComponent(p.slice(3)), url.searchParams.get("ordem") || "", origemVisita(url)));
       }
 
-      return html(await renderVitrine(env, "", url.searchParams.get("ordem") || ""));
+      return html(await renderVitrine(env, "", url.searchParams.get("ordem") || "", origemVisita(url)));
     } catch (e) {
       return new Response("Erro: " + (e && e.message ? e.message : e), { status: 500 });
     }
@@ -1201,16 +1205,64 @@ function roteiroTikTok(o) {
     legendas: falas.map((f) => `${f.t} — ${f.fala}`),
     cenas: falas.map((f, i) => `Cena ${i + 1} (${f.t}): ${f.cena}`),
     chamada: `Procure por "${nomeBusca}" no link da bio`,
-    hashtags: hashtags(o),
+    hashtags: hashtags(o, "tiktok"),
   };
 }
 
-function hashtags(o) {
-  const base = { "artigos-cristaos": ["#fé", "#versiculododia", "#presentecristao"],
-                 "casa-cozinha": ["#achadinhos", "#casaeorganizacao", "#cozinha"],
-                 "moda-acessorios": ["#look", "#achadinhosdemoda", "#acessorios"],
-                 "papelaria-educacao": ["#papelaria", "#planner", "#materialescolar"] };
-  return ["#garimpo", ...(base[o.categoria] || ["#achadinhos"])].join(" ");
+function hashtags(o, rede) {
+  const base = { "artigos-cristaos": ["#fé", "#versiculododia", "#presentecristao", "#artigoscristaos"],
+                 "casa-cozinha": ["#casaeorganizacao", "#cozinha", "#utilidadesdomesticas", "#organizacao"],
+                 "moda-acessorios": ["#look", "#achadinhosdemoda", "#acessorios", "#modafeminina"],
+                 "papelaria-educacao": ["#papelaria", "#planner", "#materialescolar", "#estudos"] };
+  const loja = { shopee: "#achadinhosshopee", mercadolivre: "#achadosmercadolivre", tiktokshop: "#tiktokshop" }[o.loja];
+  /* o TikTok lê hashtag como assunto: poucas e certeiras funcionam melhor */
+  const extra = rede === "tiktok" ? ["#tiktokmefezcomprar", "#achadinhos"] : ["#achadinhos", "#achadosdodia", "#garimpo"];
+  const todas = [...extra, ...(base[o.categoria] || []), ...(loja ? [loja] : [])];
+  return [...new Set(todas)].slice(0, rede === "tiktok" ? 5 : 9).join(" ");
+}
+
+/* Legenda pensada para cada rede. No Instagram e no TikTok o endereço
+   escrito na legenda não vira toque, então a legenda leva a pessoa ao
+   link da bio, e o link rastreado vai na figurinha do Stories. */
+function nomeCurto(o) {
+  const n = String(o.nome || "").trim();
+  if (n.length <= 38) return n;
+  const corte = n.slice(0, 38);
+  const esp = corte.lastIndexOf(" ");
+  return corte.slice(0, esp > 18 ? esp : 38);
+}
+function linhaPreco(o) {
+  return temDescontoVerificavel(o)
+    ? `💰 De ${precoBonito(o.preco_ref)} por ${precoBonito(o.preco)} (−${descontoPct(o)}%)`
+    : `💰 ${precoBonito(o.preco)} na ${LOJAS[o.loja] ? LOJAS[o.loja].nome : "loja"}`;
+}
+function legendaInstagram(o) {
+  const det = detalhesTexto(o, 3);
+  return [
+    o.problema ? o.problema : "Achadinho do dia: " + o.nome,
+    "",
+    "✨ " + o.nome,
+    o.beneficio ? "👉 " + o.beneficio : null,
+    det.length ? "📌 " + det.join(" · ") : null,
+    linhaPreco(o),
+    o.cupom ? `🎟️ Cupom: ${o.cupom}` : null,
+    "",
+    `🔗 Link na bio → procure por "${nomeCurto(o)}"`,
+    "📌 Salve este post para achar depois",
+    "",
+    AVISO_AFILIADA,
+    "",
+    hashtags(o, "instagram"),
+  ].filter((l) => l !== null).join("\n");
+}
+function legendaTiktok(o) {
+  return [
+    (o.problema || o.nome) + (o.beneficio ? " — " + o.beneficio : ""),
+    linhaPreco(o) + (o.cupom ? ` · cupom ${o.cupom}` : ""),
+    `🔗 Link na bio: procure por "${nomeCurto(o)}"`,
+    "Link de afiliada, sem custo a mais para você.",
+    hashtags(o, "tiktok"),
+  ].join("\n");
 }
 
 function pecaInstagram(o) {
@@ -1224,7 +1276,7 @@ function pecaInstagram(o) {
     `Procure por "${o.nome}" no link da bio.`,
     AVISO_AFILIADA,
     "",
-    r.hashtags,
+    hashtags(o, "instagram"),
   ].filter(Boolean).join("\n");
   return {
     reels: { roteiro: r.legendas, cenas: r.cenas, legenda },
@@ -1256,8 +1308,8 @@ function montarCampanha(e, oferta, canais, origem) {
       telegram: { texto: pecaTelegram(oferta, origem, e.config) },
       whatsapp: { texto: pecaPadrao(oferta, origem, "whatsapp"), lista: pecaWhatsapp(oferta) },
       vitrine: { texto: pecaVitrine(oferta) },
-      tiktok: { ...roteiroTikTok(oferta), legenda: pecaPadrao(oferta, origem, "tiktok") + "\n\n" + roteiroTikTok(oferta).hashtags },
-      instagram: { ...pecaInstagram(oferta), legenda: pecaPadrao(oferta, origem, "instagram") },
+      tiktok: { ...roteiroTikTok(oferta), legenda: legendaTiktok(oferta), link: linkPublicavel(origem, oferta, "tiktok") },
+      instagram: { ...pecaInstagram(oferta), legenda: legendaInstagram(oferta), link: linkPublicavel(origem, oferta, "instagram") },
     },
     agenda: [],
     resultados: {},
@@ -1465,9 +1517,34 @@ async function publicarCanal(env, e, campanha, oferta, canal) {
     return { status: "falhou", em: agora(), erro: (r && r.description) || "falha no envio" };
   }
 
-  /* Instagram, TikTok e WhatsApp: a peça fica pronta e a postagem é sua */
-  registrar(e, "manual", `${oferta.nome}: peça de ${canal} pronta, aguardando você concluir`);
-  return { status: "aguardando_voce", em: agora(), link: url };
+  /* Instagram, TikTok e WhatsApp: a peça fica pronta e a postagem é sua.
+     Na hora marcada o robô chama você no Telegram com a foto, a legenda
+     pronta para copiar e o botão que abre o app direto na campanha. */
+  const avisado = await avisarHoraDePostar(env, e, campanha, oferta, canal, url);
+  registrar(e, "manual", `${oferta.nome}: peça de ${nomeCanal(canal)} pronta${avisado ? ", avisei você no Telegram" : ", aguardando você concluir"}`);
+  return { status: "aguardando_voce", em: agora(), link: url, avisado };
+}
+
+async function avisarHoraDePostar(env, e, campanha, oferta, canal, url) {
+  if (!seg(env).token) return false;
+  const origem = e.config.origem || "https://garimpo.diegoperes777.workers.dev";
+  const p = campanha.pecas || {};
+  const legenda = canal === "whatsapp" ? (p.whatsapp || {}).texto : ((p[canal] || {}).legenda || "");
+  const dica = {
+    instagram: "Abra o app, toque em Postar no Stories ou no Feed: a arte sai pronta e a legenda já vai copiada. No Stories, cole o link na figurinha.",
+    tiktok: "Abra o app e toque em Postar foto: a arte vertical sai pronta e a legenda já vai copiada. Se for gravar vídeo, o roteiro está na campanha.",
+    whatsapp: "Abra o app e toque em Postar: o WhatsApp abre com o texto pronto.",
+  }[canal] || "";
+  /* sem botão para o link rastreado: um toque seu nele contaria como clique do público */
+  const botoes = { inline_keyboard: [[{ text: "📲 Abrir no app", url: `${origem}/app#campanhas` }]] };
+  const titulo = `⏰ Hora de postar no ${nomeCanal(canal)}\n\n${oferta.nome}\n${precoBonito(oferta.preco)}\n\n${dica}`;
+  let r = null;
+  const foto = oferta.foto_file_id || oferta.imagem;
+  if (foto) r = await tg(env, "sendPhoto", { chat_id: seg(env).admin, photo: foto, caption: titulo.slice(0, 1000), reply_markup: botoes });
+  if (!r || !r.ok) r = await tg(env, "sendMessage", { chat_id: seg(env).admin, text: titulo, reply_markup: botoes });
+  /* a legenda vai sozinha numa mensagem, para segurar e copiar inteira */
+  if (r && r.ok && legenda) await tg(env, "sendMessage", { chat_id: seg(env).admin, text: legenda.slice(0, 4000), disable_web_page_preview: true });
+  return !!(r && r.ok);
 }
 
 /* =======================================================================
@@ -2183,6 +2260,15 @@ async function handleApi(p, url, request, env, ctx) {
       await gravar(env, e);
       return jsonOk({ ok: true });
     }
+    if (corpo.acao === "refazer_pecas") {
+      if (!o) return jsonOk({ ok: false, erro: "oferta apagada" });
+      c.pecas = montarCampanha(e, o, c.canais, e.config.origem || url.origin).pecas;
+      c.nome = o.nome;
+      c.pendencias = ofertaPendencias(o, e);
+      registrar(e, "pecas", `Peças de ${c.nome} refeitas com os dados atuais da oferta.`);
+      await gravar(env, e);
+      return jsonOk({ ok: true });
+    }
     if (corpo.acao === "pedir_aprovacao_telegram") {
       await mandarPreviaTelegram(env, e, c, o);
       await gravar(env, e);
@@ -2336,16 +2422,16 @@ function statusConexoes(e, temToken, temShopee) {
       obs: "Quando o produto estiver na sua vitrine do TikTok Shop, prefira o vínculo pelo app; aqui fica o roteiro e a chamada.",
     },
     {
-      id: "instagram", nome: "Instagram", via: "Publicação no app",
-      estado: "peça pronta",
-      funcoes: { consulta: "na", links: "ok", materiais: "ok", publicar: "manual", agendar: "manual", metricas: "indisponivel" },
-      obs: "A publicação automática exige conta profissional e aprovação da Meta. O Garimpo entrega Reels, Stories e carrossel com legenda e o botão “Concluir publicação”.",
+      id: "instagram", nome: "Instagram", via: "Arte pronta + um toque para postar",
+      estado: temToken ? "aviso ligado" : "peça pronta",
+      funcoes: { consulta: "na", links: "ok", materiais: "ok", publicar: "manual", agendar: "ok", metricas: "parcial" },
+      obs: "Postar sozinho exige conta profissional e app aprovado pela Meta. Até lá, o Garimpo faz quase tudo: na hora marcada avisa você no Telegram; no app, um toque monta a arte do Stories ou do Feed, abre o Instagram com ela e deixa copiado o link (Stories) ou a legenda (Feed). O link da bio /ig separa os cliques que vêm do Instagram.",
     },
     {
-      id: "tiktok", nome: "TikTok (perfil)", via: "Publicação no app",
-      estado: "peça pronta",
-      funcoes: { consulta: "na", links: "ok", materiais: "ok", publicar: "manual", agendar: "manual", metricas: "indisponivel" },
-      obs: "Roteiro com demonstração nos primeiros segundos, lista de cenas para filmar e legendas prontas.",
+      id: "tiktok", nome: "TikTok (perfil)", via: "Arte pronta + um toque para postar",
+      estado: temToken ? "aviso ligado" : "peça pronta",
+      funcoes: { consulta: "na", links: "ok", materiais: "ok", publicar: "manual", agendar: "ok", metricas: "parcial" },
+      obs: "Postar sozinho exige o app aprovado pelo TikTok. Até lá: aviso no Telegram na hora marcada, um toque monta a foto vertical e abre o TikTok com a legenda copiada, e o roteiro de vídeo fica na campanha. O link da bio /tt separa os cliques que vêm do TikTok.",
     },
     {
       id: "whatsapp", nome: "WhatsApp Business", via: "Lista de interessados",
@@ -2439,6 +2525,12 @@ function nomeLoja(o) { return LOJAS[o.loja] ? LOJAS[o.loja].nome : "Loja"; }
 function jsonLd(obj) {
   return `<script type="application/ld+json">${JSON.stringify(obj).replace(/</g, "\\u003c")}</script>`;
 }
+/* de qual rede a pessoa chegou: /ig e /tt na bio levam ?de=instagram/tiktok */
+const REDES_ORIGEM = ["instagram", "tiktok", "telegram", "whatsapp"];
+function origemVisita(url) {
+  const d = String(url.searchParams.get("de") || "").toLowerCase();
+  return REDES_ORIGEM.includes(d) ? d : "";
+}
 function ofertasVisiveis(e) {
   return e.ofertas.filter((o) => {
     if (o.status !== "ativa" || !o.link) return false;
@@ -2462,6 +2554,13 @@ function copiarTexto(t,ok){
   if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(function(){toast(ok);}).catch(function(){toast("Não deu para copiar");});}
   else toast("Não deu para copiar");
 }
+(function(){
+  var de="";
+  try{de=new URLSearchParams(location.search).get("de")||"";if(de)sessionStorage.setItem("garimpo_de",de);else de=sessionStorage.getItem("garimpo_de")||"";}catch(e){}
+  if(["instagram","tiktok","telegram","whatsapp"].indexOf(de)<0)return;
+  var as=document.querySelectorAll('a[href^="/ir/"]');
+  for(var i=0;i<as.length;i++){var h=as[i].getAttribute("href");as[i].setAttribute("href",h.split("?")[0]+"?c="+de);}
+})();
 document.addEventListener("click",function(ev){
   var c=ev.target.closest("[data-cupom]");
   if(c){ev.preventDefault();copiarTexto(c.getAttribute("data-cupom"),"Cupom "+c.getAttribute("data-cupom")+" copiado");return;}
@@ -2475,7 +2574,7 @@ document.addEventListener("click",function(ev){
 });
 `;
 
-async function renderVitrine(env, catSlug, ordem) {
+async function renderVitrine(env, catSlug, ordem, de = "") {
   const e = await ler(env);
   const cats = e.categorias.filter((c) => c.ativa);
   const atual = cats.find((c) => c.slug === catSlug);
@@ -2531,7 +2630,7 @@ async function renderVitrine(env, catSlug, ordem) {
     <a class="nm" href="/o/${esc(o.id)}">${esc(o.nome)}</a>
     <div class="pr"><b>${precoHTML(o.preco)}</b>${temDescontoVerificavel(o) ? `<s>${esc(precoBonito(o.preco_ref))}</s>` : ""}</div>
     ${o.cupom ? `<button class="cp" data-cupom="${esc(o.cupom)}">${ICO.cupom}<span>${esc(o.cupom)}</span></button>` : ""}
-    <a class="cta" href="/ir/${esc(o.id)}?c=vitrine" rel="nofollow sponsored noopener" target="_blank">Ver na loja ${ICO.seta}</a>
+    <a class="cta" href="/ir/${esc(o.id)}?c=${de || "vitrine"}" rel="nofollow sponsored noopener" target="_blank">Ver na loja ${ICO.seta}</a>
   </div>
 </article>`;
   }
@@ -2551,7 +2650,7 @@ async function renderVitrine(env, catSlug, ordem) {
     <p class="hmeta">na ${esc(nomeLoja(o))} · preço conferido em ${esc(carimbo(o.consultado_em))}</p>
     ${o.cupom ? `<button class="cp" data-cupom="${esc(o.cupom)}">${ICO.cupom}<span>Cupom ${esc(o.cupom)} · tocar para copiar</span></button>` : ""}
     <div class="hbt">
-      <a class="cta" href="/ir/${esc(o.id)}?c=vitrine" rel="nofollow sponsored noopener" target="_blank">Ver na loja ${ICO.seta}</a>
+      <a class="cta" href="/ir/${esc(o.id)}?c=${de || "vitrine"}" rel="nofollow sponsored noopener" target="_blank">Ver na loja ${ICO.seta}</a>
       <button class="sec" data-nome="${esc(o.nome)}" data-url="${esc(origem)}/o/${esc(o.id)}" aria-label="Compartilhar">${ICO.share}</button>
     </div>
   </div>
@@ -2728,7 +2827,7 @@ subir.onclick=function(){scrollTo({top:0,behavior:"smooth"});};
 </body></html>`;
 }
 
-async function renderOferta(env, id) {
+async function renderOferta(env, id, de = "") {
   const e = await ler(env);
   const o = e.ofertas.find((x) => x.id === id);
   const origem = e.config.origem || "https://garimpo.diegoperes777.workers.dev";
@@ -2913,7 +3012,7 @@ h1{font-family:var(--display);font-size:26px;line-height:1.15;letter-spacing:-.0
 </footer>
 <div class="dock"><div class="ct">
   <div class="vl"><small>${temDesc ? "de " + esc(precoBonito(o.preco_ref)) + " por" : "preço na loja"}</small><b>${precoHTML(o.preco)}</b></div>
-  <a class="cta" href="/ir/${esc(o.id)}?c=pagina" rel="nofollow sponsored noopener" target="_blank">Ver na ${esc(loja)} ${ICO.seta}</a>
+  <a class="cta" href="/ir/${esc(o.id)}?c=${de || "pagina"}" rel="nofollow sponsored noopener" target="_blank">Ver na ${esc(loja)} ${ICO.seta}</a>
 </div></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script>${JS_PUBLICO}</script>
@@ -3000,9 +3099,17 @@ main>*{animation:entra .28s ease both}
 .passo label{margin-top:0}
 .passo .b{margin-bottom:0}
 .passo .b+.b,.passo .acoes{margin-top:8px}
+.passo .acoes .b,.canalpend .acoes .b{margin-top:0}
 .passo .aviso{margin-top:0;margin-bottom:10px}
-.canalpend{display:flex;gap:8px;align-items:center;margin-top:10px;font-size:13px;flex-wrap:wrap}
-.canalpend .b{flex:0 0 auto;margin:0;width:auto;padding:8px 12px;font-size:13px}
+.canalpend{margin-top:10px;font-size:13px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px}
+.canalpend .cab2{display:flex;gap:10px;align-items:center}
+.canalpend .acoes{flex-wrap:wrap;margin-top:10px}
+.canalpend .acoes .b{flex:1 1 auto;padding:9px 10px}
+.rede-ic{width:34px;height:34px;border-radius:11px;display:grid;place-items:center;color:#fff;flex:0 0 auto}
+.rede-ic.instagram{background:linear-gradient(45deg,#f9a03f,#e1306c 55%,#833ab4)}
+.rede-ic.tiktok{background:#111}
+.rede-ic.whatsapp{background:#25d366}
+.rede-ic.telegram{background:#229ED9}
 .canalpend b{font-size:14px}
 .sub2{color:var(--ink3)}
 details.tudo{margin-top:12px;border-top:1px solid var(--line);padding-top:10px}
@@ -3141,7 +3248,7 @@ var REDES=[
 var CANAIS=[["telegram","Telegram"],["vitrine","Vitrine"],["instagram","Instagram"],["tiktok","TikTok"],["whatsapp","WhatsApp"]];
 var MANUAIS={instagram:1,tiktok:1,whatsapp:1};
 var garimpoResultado=null, dicaPostagem=null;
-var view="marca", S=null, editando=null, rascunho=null, abrirForm=false, detalhesPuxados={};
+var view=(["marca","inicio","ofertas","campanhas","agenda","vitrine","comissoes","conexoes","ajustes"].indexOf(location.hash.slice(1))>=0)?location.hash.slice(1):"marca", S=null, editando=null, rascunho=null, abrirForm=false, detalhesPuxados={};
 
 var K=new URLSearchParams(location.search).get("k")||"";
 try{ if(K) localStorage.setItem("garimpo_k",K); else K=localStorage.getItem("garimpo_k")||""; }catch(e){}
@@ -3209,6 +3316,12 @@ var IC={
   busca:'<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>'
 };
 var filtroOf="todas";
+var REDE_IC={
+  instagram:'<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r="1" fill="currentColor" stroke="none"/></svg>',
+  tiktok:'<svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><path d="M16.6 2h-3.3v13.2a2.9 2.9 0 1 1-2.9-2.9c.3 0 .6 0 .9.1V9a6.3 6.3 0 1 0 5.3 6.2V8.6a7.9 7.9 0 0 0 4.4 1.3V6.6a4.5 4.5 0 0 1-4.4-4.6z"/></svg>',
+  whatsapp:'<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M12 2a10 10 0 0 0-8.6 15l-1.4 5 5.2-1.4A10 10 0 1 0 12 2zm5.3 13.9c-.2.6-1.3 1.2-1.8 1.2-.5.1-1 .2-3.3-.7-2.8-1.1-4.6-4-4.7-4.2-.1-.2-1.1-1.5-1.1-2.9s.7-2 1-2.3c.2-.3.5-.3.7-.3h.5c.2 0 .4 0 .6.5l.8 2c.1.2.1.4 0 .5l-.4.6-.4.4c-.1.1-.3.3-.1.6.2.3.8 1.3 1.7 2.1 1.2 1 2.1 1.3 2.4 1.5.3.1.5.1.6-.1l.9-1.1c.2-.3.4-.2.7-.1l1.9.9c.3.1.5.2.5.3.1.2.1.7-.1 1.3z"/></svg>',
+  telegram:'<svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><path d="M21.9 4.3 18.7 19.4c-.2 1-.9 1.3-1.8.8l-4.9-3.6-2.4 2.3c-.3.3-.5.5-1 .5l.3-5 9.2-8.3c.4-.4-.1-.6-.6-.2L6.1 13.1 1.2 11.6c-1-.3-1-1 .2-1.5L20.6 2.6c.9-.3 1.6.2 1.3 1.7z"/></svg>'
+};
 
 /* aviso que aparece embaixo e some sozinho, no lugar das caixas de alerta */
 function toast(t,erro){
@@ -3736,12 +3849,19 @@ function vMarca(){
   if(S.tarefas&&S.tarefas.length){
     o+='<button class="b" id="iratarefas" style="margin-top:14px">Ver as '+S.tarefas.length+' que esperam você</button>';
   }
-  o+='<div class="card" style="margin-top:14px"><h2>Levar as redes junto</h2>'+
+  o+='<div class="card" style="margin-top:14px"><h2>Link da bio de cada rede</h2>'+
+     '<p class="vazio">Use um link diferente em cada bio. Os cliques de quem chegou por ele aparecem separados em Comissões › Cliques.</p>'+
+     BIOS.map(function(b){
+       return '<div class="linha"><span class="rede-ic '+b[0]+'">'+REDE_IC[b[0]]+'</span><div class="cresce"><div class="tit">'+h(b[1])+'</div>'+
+         '<div class="sub">'+h(S.origem+b[2])+'</div></div><button class="b linha2 sec" data-bio="'+h(b[2])+'">Copiar</button></div>';
+     }).join("")+'</div>';
+  o+='<div class="card"><h2>Levar as redes junto</h2>'+
      '<p class="vazio">Copie este bloco e cole na bio do Instagram, do TikTok ou na descrição do canal.</p>'+
      '<pre id="blocobio">'+h(textoBio())+'</pre>'+
      '<button class="b sec" id="cpbio">Copiar o bloco</button></div>';
   return o;
 }
+var BIOS=[["instagram","Bio do Instagram","/ig"],["tiktok","Bio do TikTok","/tt"],["telegram","Descrição do Telegram","/?de=telegram"]];
 function textoBio(){
   var l=REDES.map(function(r){return r[0]+": "+r[1]+" — "+r[2];});
   l.push("Vitrine: "+location.origin+"/");
@@ -3750,15 +3870,20 @@ function textoBio(){
 function ligarMarca(){
   var b=el("cpbio");
   if(b)b.onclick=function(){copiar(textoBio(),this);};
+  var bs=document.querySelectorAll("[data-bio]");
+  for(var i=0;i<bs.length;i++)bs[i].onclick=function(){copiar(S.origem+this.getAttribute("data-bio"),this);};
   var t=el("iratarefas");
   if(t)t.onclick=function(){view="inicio";pintar();window.scrollTo(0,0);};
 }
 function linkDoCanal(c,canal){
-  /* sem expressão regular de propósito: a montagem da página come as
+  var p=c.pecas[canal];
+  if(p&&p.link)return p.link;
+  /* campanhas antigas: o link estava escrito no meio da legenda.
+     Sem expressão regular de propósito: a montagem da página come as
      barras invertidas e já quebrou aqui uma vez */
   var t=legendaDoCanal(c,canal)||"";
   var i=t.indexOf("/ir/");
-  if(i<0)return "";
+  if(i<0)return S.origem+"/ir/"+c.oferta_id+"?c="+canal;
   var ini=t.lastIndexOf("http",i);
   if(ini<0)return "";
   var resto=t.slice(ini), fim=resto.length;
@@ -3774,24 +3899,26 @@ function legendaDoCanal(c,canal){
   return c.pecas.instagram.legenda;
 }
 function fotoDaCampanha(c){
-  var o=S.ofertas.filter(function(x){return x.id===c.oferta_id;})[0];
+  var o=ofertaDaCamp(c);
   return o&&o.imagem?o.imagem:"";
 }
-/* um toque por rede: o WhatsApp abre direto com o texto; nas outras
-   o celular abre a folha de compartilhar já com a foto e a legenda */
-function postarNoCanal(id,canal,bt){
+/* Um toque por rede. O WhatsApp abre direto com o texto. No Instagram e
+   no TikTok o app monta a arte, abre a folha de compartilhar com ela e já
+   deixa na área de transferência o que você vai precisar colar:
+   no Stories, o link (para a figurinha); no Feed e no TikTok, a legenda. */
+function postarNoCanal(id,canal,bt,formato){
   var c=acharCamp(id);
   if(!c)return;
-  var texto=legendaDoCanal(c,canal);
+  formato=formato||"story";
+  var paraFigurinha=canal==="instagram"&&formato==="story";
+  var texto=paraFigurinha?linkDoCanal(c,canal):legendaDoCanal(c,canal);
 
   /* A área de transferência só aceita escrita enquanto o toque ainda
-     "vale". Depois de esperar o download da foto o navegador recusa em
-     silêncio, que foi o que fez a legenda não chegar no Instagram.
-     Por isso a cópia é a PRIMEIRA coisa, antes de qualquer espera. */
+     "vale". Por isso a cópia é a PRIMEIRA coisa, antes de qualquer espera. */
   var copiou=false;
   try{
     if(navigator.clipboard&&navigator.clipboard.writeText){
-      navigator.clipboard.writeText(texto);
+      navigator.clipboard.writeText(texto).catch(function(){});
       copiou=true;
     }
   }catch(e){}
@@ -3800,52 +3927,50 @@ function postarNoCanal(id,canal,bt){
     window.open("https://wa.me/?text="+encodeURIComponent(texto),"_blank");
     return;
   }
-
-  /* O Instagram e o TikTok jogam fora o texto quando vai foto junto.
-     Não dá para contornar: a legenda vai colada por você. O aviso fica
-     na tela, não num alerta, para continuar lá quando você voltar. */
-  dicaPostagem={canal:canal,id:id,copiou:copiou};
-  var foto=fotoDaCampanha(c);
+  var o=ofertaDaCamp(c);
+  if(!o){toast("Oferta não encontrada.",true);return;}
+  dicaPostagem={canal:canal,id:id,copiou:copiou,formato:formato,figurinha:paraFigurinha};
   var orig=bt.textContent;
-  bt.disabled=true;bt.textContent="Preparando...";
-  function semFoto(){
-    dicaPostagem.semfoto=true;
+  bt.disabled=true;bt.textContent="Montando a arte...";
+  gerarArte(o,formato,paraFigurinha?"link":"bio").then(function(bl){
+    var arq=new File([bl],nomeArquivo(o,formato),{type:"image/png"});
     bt.disabled=false;bt.textContent=orig;
-    pintar();
-  }
-  if(!foto||!navigator.share){semFoto();return;}
-  fetch("/foto?u="+encodeURIComponent(foto)).then(function(r){
-    if(!r.ok)throw new Error("foto");
-    return r.blob();
-  }).then(function(b){
-    var arq=new File([b],"garimpo.jpg",{type:b.type||"image/jpeg"});
-    if(navigator.canShare&&!navigator.canShare({files:[arq]}))throw new Error("sem arquivo");
-    return navigator.share({files:[arq],text:texto});
-  }).then(function(){
+    if(!(navigator.share&&navigator.canShare&&navigator.canShare({files:[arq]}))){
+      salvarArquivo(bl,arq.name);dicaPostagem.baixou=true;pintar();return;
+    }
+    return navigator.share({files:[arq]}).then(function(){pintar();},function(err){
+      if(err&&err.name==="AbortError"){dicaPostagem=null;pintar();return;}
+      /* o celular achou que passou tempo demais desde o toque: um toque novo resolve */
+      dicaPostagem.pendente=arq;pintar();
+    });
+  }).catch(function(){
     bt.disabled=false;bt.textContent=orig;
-    pintar();
-  }).catch(function(err){
-    bt.disabled=false;bt.textContent=orig;
-    if(err&&err.name==="AbortError"){dicaPostagem=null;pintar();return;}
-    semFoto();
+    dicaPostagem.semfoto=true;pintar();
   });
 }
 function blocoDica(){
   if(!dicaPostagem)return "";
-  var n=nomeCanal(dicaPostagem.canal);
-  var t='<div class="achado"><b>A foto foi. Falta colar a legenda.</b><br>'+
-    'O '+h(n)+' descarta o texto quando a foto vai junto — não tem jeito pelo compartilhar.<br><br>';
-  if(dicaPostagem.semfoto)
-    t='<div class="aviso"><b>Seu aparelho não compartilhou a foto.</b><br>'+
-      'Segure na foto do produto, em Ofertas, para salvar na galeria. Depois abra o '+h(n)+'.<br><br>';
-  t+=(dicaPostagem.copiou
-      ?'A legenda já está copiada: toque no campo de legenda do '+h(n)+' e segure para colar.'
-      :'Copie a legenda no botão abaixo e cole no campo de legenda do '+h(n)+'.');
-  if(dicaPostagem.canal==="instagram")
-    t+='<br><br>Em legenda do Instagram o endereço não fica clicável. Para virar toque, use o link na figurinha do Stories ou no link da bio — o botão abaixo copia só ele.';
-  t+='<div class="acoes"><button class="b linha2 sec" data-dica="'+h(dicaPostagem.id)+'|'+h(dicaPostagem.canal)+'">Copiar a legenda</button>'+
-     '<button class="b linha2 sec" data-dicalink="'+h(dicaPostagem.id)+'|'+h(dicaPostagem.canal)+'">Copiar só o link</button></div>'+
-     '<div class="acoes"><button class="b linha2 sec" id="fechardica">Fechar</button></div></div>';
+  var d=dicaPostagem,n=nomeCanal(d.canal),ref=h(d.id)+'|'+h(d.canal);
+  var t;
+  if(d.pendente){
+    t='<div class="achado"><b>A arte está pronta.</b><br>Toque abaixo para abrir o '+h(n)+' com ela.'+
+      '<button class="b" id="dicashare" style="margin-top:10px">Compartilhar a arte</button>';
+  }else if(d.semfoto){
+    t='<div class="aviso"><b>Não consegui montar a arte.</b><br>Use “Baixar Story” e escolha a imagem da galeria dentro do '+h(n)+'.<br><br>';
+  }else if(d.baixou){
+    t='<div class="achado"><b>A arte foi salva no aparelho.</b><br>Abra o '+h(n)+' e escolha a imagem na galeria.<br><br>';
+  }else{
+    t='<div class="achado"><b>Arte enviada para o '+h(n)+'.</b><br>';
+  }
+  if(!d.pendente){
+    if(d.figurinha)t+=(d.copiou?'O link já está copiado: no Stories, toque em figurinhas › Link e cole.':'Copie o link abaixo e cole na figurinha de Link do Stories.');
+    else t+=(d.copiou?'A legenda já está copiada: toque no campo de legenda do '+h(n)+' e segure para colar.':'Copie a legenda abaixo e cole no campo de legenda do '+h(n)+'.');
+  }
+  t+='<div class="acoes">'+
+     (d.figurinha?'':'<button class="b linha2 sec" data-dica="'+ref+'">Copiar legenda</button>')+
+     '<button class="b linha2 sec" data-dicalink="'+ref+'">Copiar link</button></div>'+
+     '<div class="acoes"><button class="b linha2" data-ok="'+ref+'">Já postei</button>'+
+     '<button class="b linha2 sec" id="fechardica">Fechar</button></div></div>';
   return t;
 }
 function textoGarimpo(r){
@@ -3908,16 +4033,26 @@ function cartaoCampanha(c){
       if(pubs.length)o+='<p class="frase">No ar em '+h(pubs.map(nomeCanal).join(", "))+'.</p>';
       if(falhou.length)o+='<div class="aviso">Não saiu em '+h(falhou.map(nomeCanal).join(", "))+'. Abra as peças abaixo para tentar de novo.</div>';
       if(faltam.length){
-        o+='<p class="frase">Falta você postar em '+h(faltam.map(nomeCanal).join(" e "))+'. A peça já está pronta:</p>';
-        o+='<div class="acoes"><button class="b linha2 sec" data-story="'+c.id+'">Baixar Story</button>'+
-           '<button class="b linha2 sec" data-cp="tg|'+c.id+'">Copiar texto</button>'+
-           '<button class="b linha2 sec" data-link2="'+c.id+'|'+faltam[0]+'">Copiar link</button></div>';
+        o+='<p class="frase">Falta você postar em '+h(faltam.map(nomeCanal).join(" e "))+'. A arte e a legenda já estão prontas: um toque abre a rede com tudo.</p>';
         o+=faltam.map(function(x){
-          return '<div class="canalpend"><div class="cresce"><b>'+nomeCanal(x)+'</b>'+
-            '<div class="sub2">foto, descrição e link, igual ao Telegram</div></div>'+
-            '<button class="b linha2" data-abrir="'+c.id+'|'+x+'">Postar</button>'+
+          var r2=res[x]||{}, bts, sub;
+          if(x==="instagram"){
+            sub="Stories leva o link na figurinha · Feed leva a legenda";
+            bts='<button class="b linha2" data-abrir="'+c.id+'|instagram|story">Stories</button>'+
+                '<button class="b linha2" data-abrir="'+c.id+'|instagram|feed">Feed</button>';
+          }else if(x==="tiktok"){
+            sub="foto vertical com a legenda copiada · roteiro de vídeo abaixo";
+            bts='<button class="b linha2" data-abrir="'+c.id+'|tiktok|story">Postar foto</button>';
+          }else{
+            sub="abre o WhatsApp com o texto pronto";
+            bts='<button class="b linha2" data-abrir="'+c.id+'|'+x+'">Postar</button>';
+          }
+          return '<div class="canalpend"><div class="cab2"><span class="rede-ic '+x+'">'+(REDE_IC[x]||"")+'</span>'+
+            '<div class="cresce"><b>'+nomeCanal(x)+'</b>'+(r2.avisado?' <span class="tag al">avisei no Telegram</span>':'')+
+            '<div class="sub2">'+sub+'</div></div></div>'+
+            '<div class="acoes">'+bts+
             '<button class="b linha2 sec" data-link2="'+c.id+'|'+x+'">Link</button>'+
-            '<button class="b linha2 sec" data-ok="'+c.id+'|'+x+'">Já postei</button></div>';
+            '<button class="b linha2 sec" data-ok="'+c.id+'|'+x+'">Já postei</button></div></div>';
         }).join("");
       }else if(!falhou.length){
         o+='<p class="frase">Nada pendente aqui.</p>';
@@ -3940,7 +4075,8 @@ function cartaoCampanha(c){
     o+='</div>';
 
     o+='<h3>Telegram</h3><pre>'+h(c.pecas.telegram.texto)+'</pre><button class="b linha2 sec" data-cp="tg|'+c.id+'" style="margin-top:6px">Copiar texto</button>';
-    o+='<button class="b sec" data-story="'+c.id+'">Baixar Story pronto (1080x1920)</button>';
+    o+='<h3>Artes prontas</h3><div class="acoes"><button class="b linha2 sec" data-story="'+c.id+'|story">Baixar Story</button>'+
+       '<button class="b linha2 sec" data-story="'+c.id+'|feed">Baixar Feed</button></div>';
 
     o+='<details><summary>Roteiro do TikTok e as cenas para filmar</summary>';
     o+='<pre>'+h(c.pecas.tiktok.legendas.join("\\n")+"\\n\\n"+c.pecas.tiktok.cenas.join("\\n")+"\\n\\n"+c.pecas.tiktok.chamada+"\\n"+c.pecas.tiktok.hashtags)+'</pre>';
@@ -3962,6 +4098,7 @@ function cartaoCampanha(c){
     if(c.status==="rascunho"||c.status==="aprovada"){
       o+='<h3>Mais opções</h3>';
       o+='<button class="b sec" data-tgap="'+c.id+'">Pedir aprovação no meu Telegram</button>';
+      o+='<button class="b sec" data-refazer="'+c.id+'">Refazer peças com os dados atuais</button>';
       o+='<button class="b perigo" data-ds="'+c.id+'">Descartar campanha</button>';
     }
     o+='</details></div>';
@@ -3984,7 +4121,7 @@ function ligarCampanhas(){
   var abs=document.querySelectorAll("[data-abrir]");
   for(var z=0;z<abs.length;z++)abs[z].onclick=function(){
     var pr=this.getAttribute("data-abrir").split("|");
-    postarNoCanal(pr[0],pr[1],this);
+    postarNoCanal(pr[0],pr[1],this,pr[2]);
   };
   var cps=document.querySelectorAll("[data-cp]");
   for(var i=0;i<cps.length;i++)cps[i].onclick=function(){
@@ -4018,12 +4155,30 @@ function ligarCampanhas(){
   };
   var sts=document.querySelectorAll("[data-story]");
   for(var q3=0;q3<sts.length;q3++)sts[q3].onclick=function(){
-    baixarStory(acharCamp(this.getAttribute("data-story")),this);
+    var pr=this.getAttribute("data-story").split("|");
+    baixarArte(acharCamp(pr[0]),pr[1]||"story",this);
+  };
+  var rfz=document.querySelectorAll("[data-refazer]");
+  for(var q4=0;q4<rfz.length;q4++)rfz[q4].onclick=function(){
+    this.disabled=true;this.textContent="Refazendo...";
+    api("/api/campanha/acao",{id:this.getAttribute("data-refazer"),acao:"refazer_pecas"}).then(function(r){
+      toast(r.ok?"Peças refeitas":"Não deu: "+(r.erro||""),!r.ok);return carregar();
+    });
+  };
+  if(el("dicashare"))el("dicashare").onclick=function(){
+    var arq=dicaPostagem&&dicaPostagem.pendente;
+    if(!arq)return;
+    navigator.share({files:[arq]}).then(function(){dicaPostagem.pendente=null;pintar();},function(err){
+      if(err&&err.name==="AbortError")return;
+      salvarArquivo(arq,arq.name);dicaPostagem.pendente=null;dicaPostagem.baixou=true;pintar();
+    });
   };
   var oks=document.querySelectorAll("[data-ok]");
   for(var n=0;n<oks.length;n++)oks[n].onclick=function(){
     var p=this.getAttribute("data-ok").split("|");
-    api("/api/campanha/acao",{id:p[0],acao:"concluir_manual",canal:p[1]}).then(carregar);
+    if(dicaPostagem&&dicaPostagem.id===p[0])dicaPostagem=null;
+    this.disabled=true;
+    api("/api/campanha/acao",{id:p[0],acao:"concluir_manual",canal:p[1]}).then(function(){toast("Marcado como postado no "+nomeCanal(p[1]));return carregar();});
   };
   var cans=document.querySelectorAll("[data-can]");
   for(var q2=0;q2<cans.length;q2++)cans[q2].onchange=function(){
@@ -4045,11 +4200,13 @@ function aplicarDetalhes(){
   }
   return n;
 }
-/* Story pronto: a foto do produto com nome, preço e a chamada da vitrine.
-   Sai como imagem para você postar com a sua música e a sua figurinha. */
+/* Arte pronta para postar: Stories e TikTok em 1080x1920, Feed em 1080x1350.
+   Fundo claro de anúncio, a foto inteira num cartão, preço grande e a
+   chamada certa para cada rede. Tudo que importa fica fora das bordas que
+   o Instagram cobre com o nome do perfil e a caixa de resposta. */
 function fotoProxy(u){
   if(!u)return "";
-  if(u.indexOf(S.origem)===0)return u;
+  if(u.indexOf(S.origem)===0||u.charAt(0)==="/")return u;
   return S.origem+"/foto?u="+encodeURIComponent(u);
 }
 function quebrarTexto(g,texto,largura,limite){
@@ -4065,19 +4222,13 @@ function quebrarTexto(g,texto,largura,limite){
 }
 function carregarFontes(){
   try{
-    if(!document.getElementById("fontesStory")){
-      var l=document.createElement("link");
-      l.id="fontesStory";l.rel="stylesheet";
-      l.href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;800&display=swap";
-      document.head.appendChild(l);
-    }
     if(!document.fonts||!document.fonts.load)return Promise.resolve();
-    return Promise.all([
-      document.fonts.load("300 120px Inter"),
-      document.fonts.load("400 48px Inter"),
-      document.fonts.load("600 42px Inter"),
-      document.fonts.load("800 36px Inter")
+    var espera=Promise.all([
+      document.fonts.load("800 50px Outfit"),document.fonts.load("700 50px Outfit"),
+      document.fonts.load("400 40px Inter"),document.fonts.load("600 40px Inter")
     ]).catch(function(){});
+    /* sem internet boa a fonte pode não vir: depois de 2,5 s desenha com a do sistema */
+    return Promise.race([espera,new Promise(function(ok){setTimeout(ok,2500);})]);
   }catch(e){return Promise.resolve();}
 }
 function fotoGrande(u){
@@ -4110,130 +4261,178 @@ function ajustarNome(g,nome,largura,maxLinhas,tamIni,tamMin,familia,peso){
   }
   return {tam:tam,linhas:linhas};
 }
-function baixarStory(camp,bt){
-  var o=S.ofertas.filter(function(x){return x.id===camp.oferta_id;})[0];
-  if(!o){alert("Oferta não encontrada.");return;}
-  bt.disabled=true;bt.textContent="Montando...";
-  carregarFontes().then(function(){desenharStory(o,bt);});
+function carregarImg(u,alt){
+  return new Promise(function(ok){
+    if(!u){ok(null);return;}
+    var img=new Image(),tentou=false;
+    img.crossOrigin="anonymous";
+    img.onload=function(){ok(img);};
+    img.onerror=function(){if(alt&&!tentou){tentou=true;img.src=alt;return;}ok(null);};
+    img.src=u;
+  });
 }
-function desenharStory(o,bt){
-  var L=1080,A=1920,M=72;
+function nomeCurto(n){
+  n=String(n||"").trim();
+  if(n.length<=38)return n;
+  var c=n.slice(0,38),e=c.lastIndexOf(" ");
+  return c.slice(0,e>18?e:38);
+}
+function numPreco(p){return Number(String(p||"").replace(/[^0-9,.]/g,"").split(".").join("").replace(",","."))||0;}
+/* destino: "link" = Stories do Instagram (figurinha de link); "bio" = feed, TikTok e download */
+function gerarArte(o,formato,destino){
+  return carregarFontes().then(function(){
+    return Promise.all([
+      o.imagem?carregarImg(fotoProxy(fotoGrande(o.imagem)),fotoProxy(o.imagem)):Promise.resolve(null),
+      carregarImg("/icone-192.png")
+    ]);
+  }).then(function(r){return desenharArte(o,formato,destino,r[0],r[1]);});
+}
+function desenharArte(o,formato,destino,foto,icone){
+  var story=formato!=="feed";
+  var L=1080,A=story?1920:1350,M=story?80:64;
+  var Y=story?{topo:250,cy:340,ch:820,gap:96,cta:1572,ctaH:118,aviso:1752}
+             :{topo:92,cy:152,ch:680,gap:82,cta:1146,ctaH:92,aviso:1326};
   var cv=document.createElement("canvas");cv.width=L;cv.height=A;
   var g=cv.getContext("2d");
   g.imageSmoothingEnabled=true;g.imageSmoothingQuality="high";
-  var INTER='Inter, system-ui, -apple-system, sans-serif';
-  var TEXTO="#1a1a1a", SUAVE="#767676", VERDE="#00a650", LARANJA="#ee4d2d", LINHA="#ebebeb";
+  var OUT="Outfit, Inter, system-ui, sans-serif", INT="Inter, system-ui, sans-serif";
+  var TINTA="#17140f",SUAVE="#7a736a",MARCA="#ee4d2d",MARCA2="#ff7b47",ESCURO="#c43a1c",VERDE="#137a46";
+  var larg=L-M*2;
 
-  function fundo(){ g.fillStyle="#ffffff";g.fillRect(0,0,L,A); }
+  /* fundo claro com um brilho quente nos cantos */
+  g.fillStyle="#faf7f3";g.fillRect(0,0,L,A);
+  var r1=g.createRadialGradient(L,0,0,L,0,A*.55);r1.addColorStop(0,"rgba(255,123,71,.20)");r1.addColorStop(1,"rgba(255,123,71,0)");
+  g.fillStyle=r1;g.fillRect(0,0,L,A);
+  var r2=g.createRadialGradient(0,A,0,0,A,A*.5);r2.addColorStop(0,"rgba(214,160,60,.14)");r2.addColorStop(1,"rgba(214,160,60,0)");
+  g.fillStyle=r2;g.fillRect(0,0,L,A);
 
-  function topo(){
-    g.textAlign="left";
-    g.fillStyle=LARANJA;g.font='800 38px '+INTER;
-    g.fillText("GARIMPO",M,112);
-    var loja={shopee:"Shopee",mercadolivre:"Mercado Livre",tiktokshop:"TikTok Shop"}[o.loja]||"";
-    if(loja){
-      g.font='500 26px '+INTER;
-      var w=g.measureText(loja).width+40;
-      g.fillStyle="#f1f1f3";
-      pilula(g,L-M-w,76,w,48,24);g.fill();
-      g.fillStyle=SUAVE;g.textAlign="center";
-      g.fillText(loja,L-M-w/2,107);
-      g.textAlign="left";
-    }
+  /* topo: marca e selo */
+  var tamIc=story?68:58;
+  if(icone){g.save();pilula(g,M,Y.topo-tamIc+12,tamIc,tamIc,tamIc*.28);g.clip();g.drawImage(icone,M,Y.topo-tamIc+12,tamIc,tamIc);g.restore();}
+  g.textAlign="left";g.textBaseline="alphabetic";
+  g.fillStyle=TINTA;g.font="800 "+(story?54:46)+"px "+OUT;
+  g.fillText("Garimpo",M+(icone?tamIc+18:0),Y.topo);
+  var cat=(S.categorias.filter(function(k){return k.slug===o.categoria;})[0]||{}).nome;
+  var selo=o.destaque?"ACHADO DO DIA":(cat?cat.toUpperCase():"ACHADINHO");
+  g.font="700 "+(story?26:22)+"px "+INT;
+  var ws=g.measureText(selo).width+48,hs=story?56:48;
+  g.fillStyle=o.destaque?"#fdf0d4":"#ffffff";
+  pilula(g,L-M-ws,Y.topo-hs+12,ws,hs,hs/2);g.fill();
+  if(!o.destaque){g.strokeStyle="#ece6de";g.lineWidth=2;g.stroke();}
+  g.fillStyle=o.destaque?"#9a6a0c":SUAVE;g.textAlign="center";
+  g.fillText(selo,L-M-ws/2,Y.topo-hs/2+12+(story?9:8));
+
+  /* cartão com a foto inteira */
+  g.save();
+  g.shadowColor="rgba(70,40,15,.16)";g.shadowBlur=70;g.shadowOffsetY=28;
+  g.fillStyle="#ffffff";pilula(g,M,Y.cy,larg,Y.ch,48);g.fill();
+  g.restore();
+  g.save();pilula(g,M,Y.cy,larg,Y.ch,48);g.clip();
+  if(foto){
+    var pad=story?56:44,bw=larg-pad*2,bh=Y.ch-pad*2;
+    var e=Math.min(bw/foto.width,bh/foto.height),lw=foto.width*e,lh=foto.height*e;
+    g.drawImage(foto,M+pad+(bw-lw)/2,Y.cy+pad+(bh-lh)/2,lw,lh);
+  }else{
+    g.fillStyle="#f3efe9";g.fillRect(M,Y.cy,larg,Y.ch);
+    g.fillStyle="#b6aea4";g.font="500 40px "+INT;g.textAlign="center";
+    g.fillText("sem foto",L/2,Y.cy+Y.ch/2);
+  }
+  g.restore();
+
+  /* loja e cupom dentro do cartão, embaixo */
+  var loja={shopee:"Shopee",mercadolivre:"Mercado Livre",tiktokshop:"TikTok Shop"}[o.loja]||"";
+  var py=Y.cy+Y.ch-(story?32:26), ph=story?54:46;
+  g.textAlign="center";
+  if(loja){
+    g.font="600 "+(story?25:22)+"px "+INT;
+    var wl=g.measureText(loja).width+40;
+    g.fillStyle="rgba(243,239,233,.96)";pilula(g,M+28,py-ph,wl,ph,ph/2);g.fill();
+    g.fillStyle=SUAVE;g.fillText(loja,M+28+wl/2,py-ph/2+(story?9:8));
+  }
+  if(o.cupom){
+    var tc="CUPOM "+String(o.cupom).toUpperCase();
+    g.font="800 "+(story?26:23)+"px "+INT;
+    var wc=g.measureText(tc).width+44;
+    g.fillStyle="#fff0ea";pilula(g,L-M-28-wc,py-ph,wc,ph,ph/2);g.fill();
+    g.setLineDash([9,7]);g.strokeStyle=MARCA;g.lineWidth=2.5;g.stroke();g.setLineDash([]);
+    g.fillStyle=ESCURO;g.fillText(tc,L-M-28-wc/2,py-ph/2+(story?9:8));
   }
 
-  function temDesconto(){
-    var a=Number(String(o.preco_ref||"").replace(/[^0-9,.]/g,"").replace(",",".")),
-        b=Number(String(o.preco||"").replace(/[^0-9,.]/g,"").replace(",","."));
-    return (o.preco_ref&&o.preco_ref_fonte&&a&&b&&a>b)?[a,b]:null;
+  /* selo de desconto no canto do cartão */
+  var a=numPreco(o.preco_ref),b=numPreco(o.preco);
+  var desc=(o.preco_ref&&o.preco_ref_fonte&&a&&b&&a>b)?Math.round((1-b/a)*100):0;
+  if(desc>0){
+    var rr=story?96:82,cx=L-M-rr+18,cy=Y.cy+rr-18;
+    g.save();g.shadowColor="rgba(19,122,70,.35)";g.shadowBlur=30;g.shadowOffsetY=10;
+    g.fillStyle=VERDE;g.beginPath();g.arc(cx,cy,rr,0,Math.PI*2);g.fill();g.restore();
+    g.fillStyle="#fff";g.textAlign="center";
+    g.font="800 "+(story?58:50)+"px "+OUT;g.fillText("-"+desc+"%",cx,cy+(story?12:10));
+    g.font="700 "+(story?24:21)+"px "+INT;g.fillText("OFF",cx,cy+(story?46:40));
   }
 
-  function textos(){
-    var Y_LINHA=1190, Y_NOME_FIM=1352, Y_DE=1436, Y_PRECO=1566,
-        Y_DICA=1642, Y_BOTAO=1686, H_BOTAO=118, Y_AVISO=1880;
-    var larg=L-M*2;
+  /* nome */
+  g.textAlign="left";g.fillStyle=TINTA;
+  var n=ajustarNome(g,o.nome||"",larg,2,story?60:50,story?42:36,OUT,"700");
+  g.font="700 "+n.tam+"px "+OUT;
+  var y=Y.cy+Y.ch+Y.gap, passo=Math.round(n.tam*1.15);
+  for(var i=0;i<n.linhas.length;i++){g.fillText(n.linhas[i],M,y);if(i<n.linhas.length-1)y+=passo;}
 
-    g.strokeStyle=LINHA;g.lineWidth=2;
-    g.beginPath();g.moveTo(M,Y_LINHA);g.lineTo(L-M,Y_LINHA);g.stroke();
-
-    g.textAlign="left";g.fillStyle=TEXTO;
-    var n=ajustarNome(g,o.nome||"",larg,3,48,32,INTER,"400");
-    g.font='400 '+n.tam+'px '+INTER;
-    var passo=Math.round(n.tam*1.3);
-    for(var i=n.linhas.length-1,y=Y_NOME_FIM;i>=0;i--,y-=passo)g.fillText(n.linhas[i],M,y);
-
-    var d=temDesconto();
-    if(d){
-      var de="R$ "+d[0].toFixed(2).replace(".",",");
-      g.font='400 34px '+INTER;g.fillStyle=SUAVE;
-      g.fillText(de,M,Y_DE);
-      var wde=g.measureText(de).width;
-      g.strokeStyle=SUAVE;g.lineWidth=2;
-      g.beginPath();g.moveTo(M,Y_DE-11);g.lineTo(M+wde,Y_DE-11);g.stroke();
-    }
-
-    g.fillStyle=TEXTO;g.font='300 122px '+INTER;
-    var preco=precoTexto(o.preco);
-    g.fillText(preco,M,Y_PRECO);
-    var wp=g.measureText(preco).width;
-    if(d){
-      var pct=Math.round((1-d[1]/d[0])*100);
-      if(pct>0){
-        g.fillStyle=VERDE;g.font='600 44px '+INTER;
-        g.fillText(pct+"% OFF",M+wp+28,Y_PRECO-10);
-      }
-    }
-
-    g.fillStyle=SUAVE;g.font='400 30px '+INTER;
-    g.fillText("procure por este nome na vitrine",M,Y_DICA);
-
-    g.fillStyle=LARANJA;
-    pilula(g,M,Y_BOTAO,larg,H_BOTAO,18);g.fill();
-    g.fillStyle="#ffffff";g.font='600 42px '+INTER;g.textAlign="center";
-    g.fillText("VER NO LINK DA BIO",L/2,Y_BOTAO+H_BOTAO/2+15);
-
-    g.fillStyle="#9a9aa4";g.font='400 24px '+INTER;
-    g.fillText("Link de afiliada — eu recebo comissão, você não paga a mais",L/2,Y_AVISO);
+  /* preço: R$ pequeno, número grande, centavos pequenos */
+  var pt=precoTexto(o.preco), sp=pt.indexOf(" "), vg=pt.lastIndexOf(",");
+  var cif=sp>0?pt.slice(0,sp):"", inteiro=sp>0?pt.slice(sp+1,vg>sp?vg:pt.length):pt, cent=vg>sp?pt.slice(vg):"";
+  var big=story?150:118, peq=Math.round(big*.36);
+  var yp=y+Math.round(big*(story?1.05:.98));
+  var x=M;
+  g.fillStyle=ESCURO;
+  if(cif){g.font="700 "+peq+"px "+OUT;g.fillText(cif,x,yp-big*.52);x+=g.measureText(cif).width+10;}
+  g.font="800 "+big+"px "+OUT;g.fillText(inteiro,x,yp);x+=g.measureText(inteiro).width+4;
+  if(cent){g.font="700 "+peq+"px "+OUT;g.fillText(cent,x,yp-big*.52);x+=g.measureText(cent).width;}
+  if(desc>0){
+    var de=precoTexto(o.preco_ref);
+    g.font="500 "+(story?36:30)+"px "+INT;g.fillStyle=SUAVE;
+    var wde=g.measureText(de).width, xd=x+28, yd=yp-big*.2;
+    if(xd+wde>L-M){xd=M;yd=yp-big-14;}
+    g.fillText(de,xd,yd);
+    g.strokeStyle=SUAVE;g.lineWidth=3;g.beginPath();g.moveTo(xd,yd-11);g.lineTo(xd+wde,yd-11);g.stroke();
   }
 
-  function exportar(){
-    cv.toBlob(function(b){
-      if(!b){bt.disabled=false;bt.textContent="Não consegui montar";return;}
-      var a=document.createElement("a");
-      a.href=URL.createObjectURL(b);
-      a.download="story-"+(o.nome||"oferta").replace(/[^a-zA-Z0-9]+/g,"-").toLowerCase().slice(0,50)+".png";
-      document.body.appendChild(a);a.click();document.body.removeChild(a);
-      setTimeout(function(){URL.revokeObjectURL(a.href);},8000);
-      bt.disabled=false;bt.textContent="Baixar Story pronto (1080x1920)";
-    },"image/png");
-  }
+  /* chamada */
+  var grad=g.createLinearGradient(0,Y.cta,0,Y.cta+Y.ctaH);grad.addColorStop(0,MARCA2);grad.addColorStop(1,MARCA);
+  g.save();g.shadowColor="rgba(196,58,28,.35)";g.shadowBlur=40;g.shadowOffsetY=16;
+  g.fillStyle=grad;pilula(g,M,Y.cta,larg,Y.ctaH,Y.ctaH/2);g.fill();g.restore();
+  var chamada=destino==="link"?"TOQUE NO LINK AQUI EMBAIXO":"LINK NA BIO";
+  g.fillStyle="#fff";g.textAlign="center";g.font="700 "+(story?44:38)+"px "+OUT;
+  g.fillText(chamada,L/2,Y.cta+Y.ctaH/2+(story?15:13));
+  g.fillStyle=SUAVE;g.font="500 "+(story?28:24)+"px "+INT;
+  g.fillText(destino==="link"?"ou procure por “"+nomeCurto(o.nome)+"” na vitrine":"procure por “"+nomeCurto(o.nome)+"” na vitrine",L/2,Y.cta+Y.ctaH+(story?56:42));
+  g.fillStyle="#a39b91";g.font="400 "+(story?22:19)+"px "+INT;
+  g.fillText("Link de afiliada: eu recebo comissão, você não paga a mais",L/2,story?Y.aviso+56:Y.aviso);
 
-  /* foto inteira, sem cortar, como o anúncio mostra */
-  function comFoto(img){
-    var cx=M,cy=170,cw=L-M*2,ch=960;
-    var e=Math.min(cw/img.width,ch/img.height);
-    var lw=img.width*e,lh=img.height*e;
-    g.drawImage(img,cx+(cw-lw)/2,cy+(ch-lh)/2,lw,lh);
-    topo();textos();exportar();
-  }
-  function semFoto(){
-    g.fillStyle="#f6f6f6";g.fillRect(M,170,L-M*2,960);
-    g.fillStyle="#b6b6bc";g.font='500 40px '+INTER;g.textAlign="center";
-    g.fillText("sem foto",L/2,660);
-    topo();textos();exportar();
-  }
-
-  fundo();
-  if(!o.imagem){semFoto();return;}
-  var tentou=false;
-  var img=new Image();
-  img.crossOrigin="anonymous";
-  img.onload=function(){comFoto(img);};
-  img.onerror=function(){
-    if(!tentou){tentou=true;img.src=fotoProxy(o.imagem);return;}
-    semFoto();
-  };
-  img.src=fotoProxy(fotoGrande(o.imagem));
+  return new Promise(function(ok,falha){
+    cv.toBlob(function(bl){bl?ok(bl):falha(new Error("arte"));},"image/png");
+  });
+}
+function nomeArquivo(o,formato){
+  var base=String(o.nome||"oferta").toLowerCase().normalize("NFD").replace(/[^a-z0-9]+/g,"-").slice(0,40);
+  return "garimpo-"+formato+"-"+base+".png";
+}
+function salvarArquivo(blob,nome){
+  var a=document.createElement("a");
+  a.href=URL.createObjectURL(blob);a.download=nome;
+  document.body.appendChild(a);a.click();document.body.removeChild(a);
+  setTimeout(function(){URL.revokeObjectURL(a.href);},8000);
+}
+function ofertaDaCamp(c){return S.ofertas.filter(function(x){return x.id===c.oferta_id;})[0];}
+function baixarArte(camp,formato,bt){
+  var o=ofertaDaCamp(camp);
+  if(!o){toast("Oferta não encontrada.",true);return;}
+  var orig=bt.textContent;
+  bt.disabled=true;bt.textContent="Montando...";
+  gerarArte(o,formato,"bio").then(function(bl){
+    salvarArquivo(bl,nomeArquivo(o,formato));
+    toast(formato==="feed"?"Post do Feed salvo (1080x1350)":"Story salvo (1080x1920)");
+  }).catch(function(){toast("Não consegui montar a arte.",true);})
+  .then(function(){bt.disabled=false;bt.textContent=orig;});
 }
 function precoTexto(p){
   var v=Number(String(p||"").replace(/[^0-9,.-]/g,"").replace(/\\.(?=\\d{3}\\b)/g,"").replace(",","."));
