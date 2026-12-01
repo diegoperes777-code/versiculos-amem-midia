@@ -2797,7 +2797,7 @@ var REDES=[
 ];
 var CANAIS=[["telegram","Telegram"],["vitrine","Vitrine"],["instagram","Instagram"],["tiktok","TikTok"],["whatsapp","WhatsApp"]];
 var MANUAIS={instagram:1,tiktok:1,whatsapp:1};
-var garimpoResultado=null;
+var garimpoResultado=null, dicaPostagem=null;
 var view="marca", S=null, editando=null, rascunho=null, abrirForm=false, detalhesPuxados={};
 
 var K=new URLSearchParams(location.search).get("k")||"";
@@ -3294,33 +3294,67 @@ function postarNoCanal(id,canal,bt){
   var c=acharCamp(id);
   if(!c)return;
   var texto=legendaDoCanal(c,canal);
+
+  /* A área de transferência só aceita escrita enquanto o toque ainda
+     "vale". Depois de esperar o download da foto o navegador recusa em
+     silêncio, que foi o que fez a legenda não chegar no Instagram.
+     Por isso a cópia é a PRIMEIRA coisa, antes de qualquer espera. */
+  var copiou=false;
+  try{
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(texto);
+      copiou=true;
+    }
+  }catch(e){}
+
   if(canal==="whatsapp"){
     window.open("https://wa.me/?text="+encodeURIComponent(texto),"_blank");
     return;
   }
+
+  /* O Instagram e o TikTok jogam fora o texto quando vai foto junto.
+     Não dá para contornar: a legenda vai colada por você. O aviso fica
+     na tela, não num alerta, para continuar lá quando você voltar. */
+  dicaPostagem={canal:canal,id:id,copiou:copiou};
   var foto=fotoDaCampanha(c);
   var orig=bt.textContent;
   bt.disabled=true;bt.textContent="Preparando...";
-  function soTexto(){
-    copiar(texto,bt);
+  function semFoto(){
+    dicaPostagem.semfoto=true;
     bt.disabled=false;bt.textContent=orig;
-    alert("Legenda copiada. A foto está no cartão da oferta: segure nela para salvar, abra o "+nomeCanal(canal)+" e cole a legenda.");
+    pintar();
   }
-  if(!foto||!navigator.share){soTexto();return;}
+  if(!foto||!navigator.share){semFoto();return;}
   fetch("/foto?u="+encodeURIComponent(foto)).then(function(r){
     if(!r.ok)throw new Error("foto");
     return r.blob();
   }).then(function(b){
     var arq=new File([b],"garimpo.jpg",{type:b.type||"image/jpeg"});
     if(navigator.canShare&&!navigator.canShare({files:[arq]}))throw new Error("sem arquivo");
-    if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(texto).catch(function(){});
     return navigator.share({files:[arq],text:texto});
   }).then(function(){
     bt.disabled=false;bt.textContent=orig;
+    pintar();
   }).catch(function(err){
-    if(err&&err.name==="AbortError"){bt.disabled=false;bt.textContent=orig;return;}
-    soTexto();
+    bt.disabled=false;bt.textContent=orig;
+    if(err&&err.name==="AbortError"){dicaPostagem=null;pintar();return;}
+    semFoto();
   });
+}
+function blocoDica(){
+  if(!dicaPostagem)return "";
+  var n=nomeCanal(dicaPostagem.canal);
+  var t='<div class="achado"><b>A foto foi. Falta colar a legenda.</b><br>'+
+    'O '+h(n)+' descarta o texto quando a foto vai junto — não tem jeito pelo compartilhar.<br><br>';
+  if(dicaPostagem.semfoto)
+    t='<div class="aviso"><b>Seu aparelho não compartilhou a foto.</b><br>'+
+      'Segure na foto do produto, em Ofertas, para salvar na galeria. Depois abra o '+h(n)+'.<br><br>';
+  t+=(dicaPostagem.copiou
+      ?'A legenda já está copiada: toque no campo de legenda do '+h(n)+' e segure para colar.'
+      :'Copie a legenda no botão abaixo e cole no campo de legenda do '+h(n)+'.');
+  t+='<div class="acoes"><button class="b linha2 sec" data-dica="'+h(dicaPostagem.id)+'|'+h(dicaPostagem.canal)+'">Copiar a legenda</button>'+
+     '<button class="b linha2 sec" id="fechardica">Fechar</button></div></div>';
+  return t;
 }
 function textoGarimpo(r){
   if(!r||r.erro&&!r.cadastradas)
@@ -3336,14 +3370,15 @@ function textoGarimpo(r){
   return {ruim:false,texto:t};
 }
 function vCampanhas(){
+  var dica=blocoDica();
   var vivas=S.campanhas.filter(function(c){return c.status!=="descartada";});
-  if(!vivas.length)return '<div class="card"><h2>Campanhas</h2><p class="vazio">Nenhuma campanha ainda. Em Ofertas, toque em “Campanha” para o robô de criação montar as peças.</p></div>';
+  if(!vivas.length)return dica+'<div class="card"><h2>Campanhas</h2><p class="vazio">Nenhuma campanha ainda. Em Ofertas, toque em “Campanha” para o robô de criação montar as peças.</p></div>';
   var grupos=[
     ["Esperando sua aprovação", vivas.filter(function(c){return c.status==="rascunho";})],
     ["Falta você postar", vivas.filter(function(c){return c.status!=="rascunho"&&pendentesManuais(c).length;})],
     ["Prontas", vivas.filter(function(c){return c.status!=="rascunho"&&!pendentesManuais(c).length;})]
   ];
-  return grupos.filter(function(g){return g[1].length;}).map(function(g){
+  return dica+grupos.filter(function(g){return g[1].length;}).map(function(g){
     return '<div class="secao">'+h(g[0])+' <span>'+g[1].length+'</span></div>'+g[1].map(cartaoCampanha).join("");
   }).join("");
 }
@@ -3439,6 +3474,13 @@ function cartaoCampanha(c){
     return o;
 }
 function ligarCampanhas(){
+  var dcs=document.querySelectorAll("[data-dica]");
+  for(var y=0;y<dcs.length;y++)dcs[y].onclick=function(){
+    var pr=this.getAttribute("data-dica").split("|");
+    var cc=acharCamp(pr[0]);
+    if(cc)copiar(legendaDoCanal(cc,pr[1]),this);
+  };
+  if(el("fechardica"))el("fechardica").onclick=function(){dicaPostagem=null;pintar();};
   var abs=document.querySelectorAll("[data-abrir]");
   for(var z=0;z<abs.length;z++)abs[z].onclick=function(){
     var pr=this.getAttribute("data-abrir").split("|");
