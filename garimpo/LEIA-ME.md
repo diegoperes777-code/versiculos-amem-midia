@@ -71,3 +71,23 @@ Até lá, o Garimpo faz o resto:
 3. As legendas são feitas para cada rede: chamada para o link da bio,
    hashtags da categoria e aviso de afiliada. Campanhas antigas ganham
    as legendas novas em "Refazer peças com os dados atuais".
+
+## Robô do lucro (Ajustes › Robô do lucro)
+
+Tudo de graça, com o que o app já tem:
+
+- **Reprise das campeãs** (ligada): todo dia, no horário escolhido, a oferta
+  que mais deu clique ou comissão e não saiu no Telegram nos últimos dias
+  volta a ser divulgada. No modo "aprovar" chega no seu Telegram com o
+  botão Aprovar; no piloto automático entra direto na fila.
+- **Seleção do dia** (desligada até você ligar): um post por dia no canal
+  com os mais procurados, cada um com o seu link rastreado.
+- **Sub_id da Shopee** (desligado até você ligar): marca o canal no link
+  (`garimpo-telegram`, `garimpo-instagram`…) para o relatório dizer de onde
+  veio a venda. Confira no próximo relatório se a coluna veio preenchida.
+- **Comissões › O que mais rende**: quanto vale cada clique, os produtos
+  que mais renderam e de qual rede veio a venda.
+- **Início › Plano para faturar**: os passos que mais aumentam a comissão,
+  cada um com o botão que resolve.
+- Na vitrine: selo "em alta" nas 3 mais clicadas, ordem "Mais procurados"
+  e as vendas e a nota da Shopee em cada produto garimpado.

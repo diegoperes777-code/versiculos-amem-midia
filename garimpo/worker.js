@@ -203,6 +203,11 @@ function estadoVazio() {
       pausa_total: false,
       resumo_diario: { ativo: true, hora: "20:00" },
       midia_paga: { ativa: false, aprovado_em: 0, canal: "", publico: "", criativo: "", orcamento: 0, encerra: "" },
+      /* robô do lucro: tudo de graça, com o que o app já tem */
+      lucro: {
+        reprise: { ativo: true, dias: 7, por_dia: 1, hora: "10:00" },   // volta a divulgar as campeãs
+        selecao: { ativo: false, hora: "19:00", qtd: 5 },                // "os mais procurados" no canal
+      },
       canais: {
         telegram:  { ativo: true,  limite_dia: 3, autopiloto: false, categorias: [], horarios: ["12:00"] },
         vitrine:   { ativo: true,  limite_dia: 20, autopiloto: true,  categorias: [], horarios: [] },
@@ -255,6 +260,11 @@ async function ler(env) {
   e.config.canais = { ...base.config.canais, ...(e.config.canais || {}) };
   e.config.resumo_diario = { ...base.config.resumo_diario, ...(e.config.resumo_diario || {}) };
   e.config.midia_paga = { ...base.config.midia_paga, ...(e.config.midia_paga || {}) };
+  const lu = e.config.lucro || {};
+  e.config.lucro = {
+    reprise: { ...base.config.lucro.reprise, ...(lu.reprise || {}) },
+    selecao: { ...base.config.lucro.selecao, ...(lu.selecao || {}) },
+  };
   for (const k of ["ofertas", "campanhas", "fila", "pedidos", "log", "categorias"]) {
     if (!Array.isArray(e[k])) e[k] = base[k];
   }
@@ -1626,7 +1636,11 @@ function importarComissoes(e, texto, loja) {
   const iStatus = acharColuna(cabecalho, ["status", "situa"]);
   const iComissao = acharColuna(cabecalho, ["comiss", "commission", "ganho", "receita"]);
   const iData = acharColuna(cabecalho, ["data", "date", "criado"]);
-  const iProduto = acharColuna(cabecalho, ["produto", "item", "nome"]);
+  const iProduto = acharColuna(cabecalho, ["nome do item", "nome do produto", "produto", "item name", "nome"]);
+  const iItem = acharColuna(cabecalho, ["id do item", "item id", "itemid", "id do produto"]);
+  /* a Shopee devolve as Sub_ids que foram no link: é por elas que dá
+     para saber qual canal e qual oferta trouxe cada venda */
+  const iSubs = cabecalho.map((c, i) => (/sub.?id/i.test(c) ? i : -1)).filter((i) => i >= 0);
   if (iPedido < 0) {
     return { lidos: linhas.length, novos: 0, repetidos: 0, aviso: "Não achei a coluna do número do pedido. Importe o relatório oficial sem alterar o cabeçalho." };
   }
@@ -1644,12 +1658,65 @@ function importarComissoes(e, texto, loja) {
       produto: iProduto >= 0 ? l[iProduto] : "",
       data: iData >= 0 ? l[iData] : "",
       comissao: iComissao >= 0 ? precoNumero(l[iComissao]) : 0,
+      item_id: iItem >= 0 ? String(l[iItem] || "").trim() : "",
+      sub_id: iSubs.map((i) => l[i]).filter(Boolean).join(" "),
       status: statusComissao(iStatus >= 0 ? l[iStatus] : ""),
       importado_em: agora(),
     });
   }
   registrar(e, "csv", `CSV de ${loja || "loja"}: ${novos} novos, ${repetidos} repetidos ignorados.`);
   return { lidos: linhas.length, novos, repetidos, aviso: "" };
+}
+
+/* de qual canal veio a venda: o Sub_id que o app põe no link é "garimpo-<canal>" */
+function canalDoPedido(p) {
+  const m = String(p.sub_id || "").match(/garimpo-([a-z]+)/i);
+  return m ? m[1].toLowerCase() : "";
+}
+/* liga cada pedido do relatório a uma oferta: pelo id do item da Shopee
+   ou, sem ele, pelo começo do nome */
+function ofertaDoPedido(e, p, cache) {
+  const chave = (p.item_id || "") + "|" + (p.produto || "");
+  if (cache && chave in cache) return cache[chave];
+  let achada = null;
+  if (p.item_id) achada = e.ofertas.find((o) => (o.detalhes || {}).item_id === p.item_id || String(o.link || "").includes(p.item_id)) || null;
+  if (!achada && p.produto) {
+    const alvo = semAcento(String(p.produto)).toLowerCase().slice(0, 28);
+    if (alvo.length >= 10) achada = e.ofertas.find((o) => semAcento(o.nome || "").toLowerCase().slice(0, 28) === alvo ||
+      semAcento(String(p.produto)).toLowerCase().includes(semAcento(o.nome || "").toLowerCase().slice(0, 24))) || null;
+  }
+  if (cache) cache[chave] = achada;
+  return achada;
+}
+function analiseGanhos(e, dias) {
+  const limite = agora() - dias * 86400000;
+  const porOferta = {}, porCanal = {}, porProduto = {};
+  let total = 0;
+  const cache = {};
+  for (const p of e.pedidos) {
+    if (p.status === "cancelada" || p.importado_em < limite) continue;
+    total += p.comissao;
+    const o = ofertaDoPedido(e, p, cache);
+    if (o) porOferta[o.id] = (porOferta[o.id] || 0) + p.comissao;
+    const nome = o ? o.nome : (p.produto || "sem nome no relatório");
+    porProduto[nome] = porProduto[nome] || { nome, valor: 0, pedidos: 0, id: o ? o.id : "" };
+    porProduto[nome].valor += p.comissao;
+    porProduto[nome].pedidos++;
+    const c = canalDoPedido(p);
+    if (c) porCanal[c] = (porCanal[c] || 0) + p.comissao;
+  }
+  let cliques = 0;
+  const desde = dataLocalISO(limite);
+  for (const [k, v] of Object.entries(e.cliques || {})) {
+    if (k.startsWith("dia|") && k.split("|")[1] >= desde) cliques += v;
+  }
+  return {
+    total, cliques,
+    valor_clique: cliques ? total / cliques : 0,
+    por_oferta: porOferta,
+    por_canal: porCanal,
+    produtos: Object.values(porProduto).sort((a, b) => b.valor - a.valor).slice(0, 8),
+  };
 }
 
 function resumoComissoes(e, dias) {
@@ -1701,7 +1768,22 @@ function cliquesPorDia(e, dias) {
   return saida;
 }
 
+/* uma passada só pelos cliques: o plano grátis dá 10 ms de CPU */
+function cliquesPorOferta(e) {
+  if (e._cpo) return e._cpo;
+  const m = {};
+  for (const [k, v] of Object.entries(e.cliques || {})) {
+    if (k.startsWith("dia|") || k.startsWith("escritas|")) continue;
+    const id = k.split("|")[0];
+    m[id] = (m[id] || 0) + v;
+  }
+  Object.defineProperty(e, "_cpo", { value: m, enumerable: false, configurable: true });
+  return m;
+}
 function cliquesDaOferta(e, id) {
+  return cliquesPorOferta(e)[id] || 0;
+}
+function _cliquesDaOfertaAntigo(e, id) {
   let n = 0;
   for (const [k, v] of Object.entries(e.cliques || {})) {
     if (!k.startsWith("dia|") && !k.startsWith("escritas|") && k.split("|")[0] === id) n += v;
@@ -1808,6 +1890,17 @@ async function rotinaSupervisor(env) {
     }
   }
 
+  /* robô do lucro */
+  const marcasAntes = e.config.ultima_reprise + "|" + e.config.ultima_selecao;
+  try {
+    await roboReprise(env, e, false);
+    await roboSelecao(env, e, false);
+    if (e.config.ultima_reprise + "|" + e.config.ultima_selecao !== marcasAntes) mudou = true;
+  } catch (erro) {
+    registrar(e, "lucro", "Robô do lucro falhou: " + String((erro && erro.message) || erro));
+    mudou = true;
+  }
+
   /* resumo diário no seu Telegram privado */
   const cfg = e.config.resumo_diario;
   if (cfg.ativo && horaLocal() >= (cfg.hora || "20:00") && e.config.ultimo_resumo !== dataLocalISO()) {
@@ -1816,6 +1909,114 @@ async function rotinaSupervisor(env) {
     await enviarResumo(env, e);
   }
   if (mudou) await gravar(env, e);
+}
+
+/* =======================================================================
+   ROBÔ DO LUCRO — mais vendas sem gastar nada
+   1) Reprise: quem já deu clique ou comissão volta a ser divulgado depois
+      de alguns dias (público novo chega todo dia no canal).
+   2) Seleção do dia: um post no canal com os mais procurados, cada um
+      com o seu link rastreado.
+   ======================================================================= */
+
+function canaisPadrao(e, o) {
+  const lista = [];
+  for (const [k, c] of Object.entries(e.config.canais || {})) {
+    if (k === "vitrine" || !c || !c.ativo) continue;
+    if ((c.categorias || []).length && o.categoria && !c.categorias.includes(o.categoria)) continue;
+    lista.push(k);
+  }
+  return lista.length ? lista : ["telegram"];
+}
+function proximoHorarioHoje(e, canal) {
+  const hs = (((e.config.canais || {})[canal] || {}).horarios || []).slice().sort();
+  const agoraHH = horaLocal();
+  const h = hs.find((x) => x > agoraHH);
+  return h ? localParaEpoch(dataLocalISO() + "T" + h) : agora();
+}
+function campeasParaReprise(e, dias) {
+  const ganhos = analiseGanhos(e, 60).por_oferta;
+  const cliques = cliquesPorOferta(e);
+  const ultimaTg = {}, emAndamento = new Set();
+  for (const c of e.campanhas) {
+    const t = c.resultados && c.resultados.telegram;
+    if (t && t.status === "publicado") ultimaTg[c.oferta_id] = Math.max(ultimaTg[c.oferta_id] || 0, t.em || 0);
+    if (c.status === "rascunho" || c.status === "aprovada") emAndamento.add(c.oferta_id);
+  }
+  const limite = agora() - dias * 86400000;
+  return e.ofertas
+    .filter((o) => o.status === "ativa" && o.link && !emAndamento.has(o.id) && (ultimaTg[o.id] || 0) < limite)
+    .map((o) => ({ o, nota: (ganhos[o.id] || 0) * 20 + (cliques[o.id] || 0), ganho: ganhos[o.id] || 0, cliques: cliques[o.id] || 0 }))
+    .filter((x) => x.nota > 0 && !ofertaPendencias(x.o, e).length)
+    .sort((a, b) => b.nota - a.nota);
+}
+async function roboReprise(env, e, forcado) {
+  const r = e.config.lucro.reprise;
+  if (!forcado && (!r.ativo || e.config.pausa_total)) return { feitas: 0 };
+  if (!forcado && (e.config.ultima_reprise === dataLocalISO() || horaLocal() < (r.hora || "10:00"))) return { feitas: 0 };
+  e.config.ultima_reprise = dataLocalISO();
+  const escolhidas = campeasParaReprise(e, Math.max(1, Number(r.dias) || 7)).slice(0, Math.max(1, Math.min(5, Number(r.por_dia) || 1)));
+  const origem = e.config.origem || "https://garimpo.diegoperes777.workers.dev";
+  for (const x of escolhidas) {
+    const c = montarCampanha(e, x.o, canaisPadrao(e, x.o), origem);
+    c.reprise = true;
+    c.motivo = [x.cliques ? x.cliques + " cliques" : "", x.ganho ? "R$ " + x.ganho.toFixed(2).replace(".", ",") + " em comissão" : ""].filter(Boolean).join(" · ");
+    e.campanhas.unshift(c);
+    if (e.config.modo === "auto" || canalEmAutopiloto(e, "telegram", x.o.categoria)) {
+      c.status = "aprovada";
+      const quando = proximoHorarioHoje(e, "telegram");
+      for (const canal of c.canais) agendar(e, c.id, canal, quando);
+      registrar(e, "reprise", `Reprise de ${x.o.nome} (${c.motivo}) agendada para ${carimbo(quando)}.`);
+    } else {
+      registrar(e, "reprise", `Reprise de ${x.o.nome} (${c.motivo}) esperando sua aprovação.`);
+      await mandarPreviaTelegram(env, e, c, x.o, `🔁 *Reprise de campeã* (${c.motivo})\nJá vendeu ou chamou atenção: vale divulgar de novo.`);
+    }
+  }
+  return { feitas: escolhidas.length };
+}
+function selecaoDoDia(e, qtd) {
+  const cliques = cliquesPorOferta(e);
+  return ofertasVisiveis(e)
+    .filter((o) => !ofertaPendencias(o, e).length)
+    .sort((a, b) => (cliques[b.id] || 0) - (cliques[a.id] || 0) || (b.destaque ? 1 : 0) - (a.destaque ? 1 : 0) || b.criado_em - a.criado_em)
+    .slice(0, qtd);
+}
+function textoSelecao(e, lista, origem) {
+  const l = ["🔥 Os mais procurados de hoje no Garimpo", ""];
+  lista.forEach((o, i) => {
+    l.push(`${i + 1}. ${o.nome}`);
+    l.push(temDescontoVerificavel(o)
+      ? `💰 De ${precoBonito(o.preco_ref)} por ${precoBonito(o.preco)} (−${descontoPct(o)}%)`
+      : `💰 ${precoBonito(o.preco)}`);
+    if (o.cupom) l.push(`🎟️ Cupom ${o.cupom}`);
+    l.push(`👉 ${origem}/ir/${o.id}?c=telegram`);
+    l.push("");
+  });
+  l.push(AVISO_AFILIADA);
+  return l.join("\n");
+}
+async function roboSelecao(env, e, forcado) {
+  const s = e.config.lucro.selecao;
+  if (!forcado && (!s.ativo || e.config.pausa_total)) return { ok: false };
+  if (!forcado && (e.config.ultima_selecao === dataLocalISO() || horaLocal() < (s.hora || "19:00"))) return { ok: false };
+  if (!seg(env).token) return { ok: false, erro: FALTA_TOKEN };
+  e.config.ultima_selecao = dataLocalISO();
+  const lista = selecaoDoDia(e, Math.max(3, Math.min(8, Number(s.qtd) || 5)));
+  if (lista.length < 3) {
+    registrar(e, "selecao", "Seleção do dia não saiu: precisa de pelo menos 3 ofertas prontas no ar.");
+    return { ok: false, erro: "precisa de pelo menos 3 ofertas prontas no ar" };
+  }
+  const origem = e.config.origem || "https://garimpo.diegoperes777.workers.dev";
+  const r = await tg(env, "sendMessage", {
+    chat_id: CANAL, text: textoSelecao(e, lista, origem), disable_web_page_preview: true,
+    reply_markup: { inline_keyboard: [[{ text: "🛍️ Ver todos na vitrine", url: origem + "/?de=telegram" }]] },
+  });
+  if (r && r.ok) {
+    registrar(e, "selecao", `Seleção do dia publicada no Telegram com ${lista.length} ofertas.`);
+    return { ok: true, n: lista.length };
+  }
+  registrar(e, "selecao", "Seleção do dia falhou: " + ((r && r.description) || "sem resposta"));
+  return { ok: false, erro: (r && r.description) || "sem resposta" };
 }
 
 /* lê de novo a página do produto só para comparar o preço */
@@ -2138,7 +2339,9 @@ async function handleApi(p, url, request, env, ctx) {
       campanhas: e.campanhas.slice(0, 60),
       fila: e.fila.filter((f) => f.status === "espera" || f.status === "revisar").sort((a, b) => a.quando - b.quando),
       tarefas: precisaDeMim(e),
-      comissoes: { total: resumoComissoes(e, 0), mes: resumoComissoes(e, 30), pedidos: e.pedidos.length },
+      comissoes: { total: resumoComissoes(e, 0), mes: resumoComissoes(e, 30), pedidos: e.pedidos.length, ganhos: analiseGanhos(e, 30),
+        ultimo_csv: e.pedidos.reduce((m, p) => Math.max(m, p.importado_em || 0), 0) },
+      tem_shopee: !!(credShopee(env).appId && credShopee(env).secret),
       cliques: { por_canal: cliquesPorCanal(e), por_categoria: cliquesPorCategoria(e), por_dia: cliquesPorDia(e, 14) },
       conexoes: statusConexoes(e, !!seg(env).token, !!(credShopee(env).appId && credShopee(env).secret)),
       log: e.log.slice(-40).reverse(),
@@ -2327,6 +2530,20 @@ async function handleApi(p, url, request, env, ctx) {
     if (soltos && ctx && ctx.waitUntil) ctx.waitUntil(processarFila(env));
     return jsonOk({ ok: true, config: e.config, soltos });
   }
+  if (p === "/api/lucro/reprise") {
+    const r = await roboReprise(env, e, true);
+    await gravar(env, e);
+    return jsonOk({ ok: true, ...r });
+  }
+  if (p === "/api/lucro/selecao") {
+    if (corpo.previa) {
+      const lista = selecaoDoDia(e, Math.max(3, Math.min(8, Number(e.config.lucro.selecao.qtd) || 5)));
+      return jsonOk({ ok: true, texto: textoSelecao(e, lista, url.origin), n: lista.length });
+    }
+    const r = await roboSelecao(env, e, true);
+    await gravar(env, e);
+    return jsonOk(r);
+  }
   if (p === "/api/pausa") {
     e.config.pausa_total = !!corpo.valor;
     registrar(e, "pausa", e.config.pausa_total ? "Pausa total ligada." : "Pausa total desligada.");
@@ -2359,10 +2576,11 @@ async function handleApi(p, url, request, env, ctx) {
   return Response.json({ erro: "rota não encontrada" }, { status: 404 });
 }
 
-async function mandarPreviaTelegram(env, e, c, o) {
+async function mandarPreviaTelegram(env, e, c, o, nota) {
   const { admin } = seg(env);
   const pend = o ? ofertaPendencias(o, e) : ["oferta apagada"];
   const texto = [
+    ...(nota ? [nota, ""] : []),
     "*Aprovar esta campanha?*", "",
     c.pecas.telegram.texto, "",
     `Canais: ${c.canais.map(nomeCanal).join(", ")}`,
@@ -2538,6 +2756,19 @@ function ofertasVisiveis(e) {
     return true;
   });
 }
+/* prova social que vem da própria Shopee (o garimpeiro guarda vendas e nota) */
+function milhar(n) {
+  if (n >= 1000) return (Math.round(n / 100) / 10).toString().replace(".", ",").replace(/,0$/, "") + " mil";
+  return String(n);
+}
+function provaSocial(o) {
+  const d = o.detalhes || {};
+  const v = Number(d.vendas) || 0, nt = Number(d.nota) || 0;
+  const p = [];
+  if (nt >= 4) p.push("★ " + nt.toFixed(1).replace(".", ","));
+  if (v >= 50) p.push(milhar(v) + " vendidos");
+  return p.join(" · ");
+}
 function prazoTexto(o) {
   if (!o.validade) return "";
   const faltam = o.validade - agora();
@@ -2582,11 +2813,17 @@ async function renderVitrine(env, catSlug, ordem, de = "") {
 
   const todas = ofertasVisiveis(e);
   let visiveis = todas.filter((o) => !catSlug || o.categoria === catSlug);
+  const cliquesVit = cliquesPorOferta(e);
+  /* as 3 mais clicadas ganham o selo "em alta" (só com procura de verdade) */
+  const emAlta = new Set(todas.filter((o) => (cliquesVit[o.id] || 0) >= 5)
+    .sort((a, b) => cliquesVit[b.id] - cliquesVit[a.id]).slice(0, 3).map((o) => o.id));
 
   if (ordem === "desconto") {
     visiveis.sort((a, b) => descontoPct(b) - descontoPct(a) || b.criado_em - a.criado_em);
   } else if (ordem === "preco") {
     visiveis.sort((a, b) => (precoNumero(a.preco) || 1e9) - (precoNumero(b.preco) || 1e9));
+  } else if (ordem === "procurados") {
+    visiveis.sort((a, b) => (cliquesVit[b.id] || 0) - (cliquesVit[a.id] || 0) || b.criado_em - a.criado_em);
   } else {
     visiveis.sort((a, b) => (b.destaque ? 1 : 0) - (a.destaque ? 1 : 0) || b.criado_em - a.criado_em);
   }
@@ -2602,7 +2839,7 @@ async function renderVitrine(env, catSlug, ordem, de = "") {
   ].join("");
 
   const base = catSlug ? "/c/" + encodeURIComponent(catSlug) : "/";
-  const ordens = [["", "Recentes"], ["desconto", "Maior desconto"], ["preco", "Menor preço"]]
+  const ordens = [["", "Recentes"], ["procurados", "Mais procurados"], ["desconto", "Maior desconto"], ["preco", "Menor preço"]]
     .map(([v, r]) => `<a class="ord ${ordem === v || (!ordem && !v) ? "on" : ""}" href="${base}${v ? "?ordem=" + v : ""}">${r}</a>`)
     .join("");
 
@@ -2613,6 +2850,7 @@ async function renderVitrine(env, catSlug, ordem, de = "") {
     if (temDescontoVerificavel(o)) s.push(`<span class="selo-off">−${descontoPct(o)}%</span>`);
     const p = prazoTexto(o);
     if (p) s.push(`<span class="selo-prazo">${ICO.relogio} ${esc(p)}</span>`);
+    if (emAlta.has(o.id)) s.push(`<span class="selo-alta">🔥 em alta</span>`);
     return s.length ? `<span class="selos">${s.join("")}</span>` : "";
   }
 
@@ -2628,6 +2866,7 @@ async function renderVitrine(env, catSlug, ordem, de = "") {
   <button class="sh" data-nome="${esc(o.nome)}" data-url="${esc(origem)}/o/${esc(o.id)}" aria-label="Compartilhar">${ICO.share}</button>
   <div class="in">
     <a class="nm" href="/o/${esc(o.id)}">${esc(o.nome)}</a>
+    ${provaSocial(o) ? `<span class="ps">${esc(provaSocial(o))}</span>` : ""}
     <div class="pr"><b>${precoHTML(o.preco)}</b>${temDescontoVerificavel(o) ? `<s>${esc(precoBonito(o.preco_ref))}</s>` : ""}</div>
     ${o.cupom ? `<button class="cp" data-cupom="${esc(o.cupom)}">${ICO.cupom}<span>${esc(o.cupom)}</span></button>` : ""}
     <a class="cta" href="/ir/${esc(o.id)}?c=${de || "vitrine"}" rel="nofollow sponsored noopener" target="_blank">Ver na loja ${ICO.seta}</a>
@@ -2740,6 +2979,8 @@ main{max-width:1100px;margin:0 auto;padding:16px 12px 8px}
 .ft img{width:100%;height:100%;object-fit:contain}
 .semfoto{width:100%;height:100%;display:grid;place-items:center;color:var(--ink3);font-size:12px;background:var(--chip)}
 .selos{position:absolute;left:8px;top:8px;display:flex;flex-direction:column;align-items:flex-start;gap:5px}
+.selo-alta{display:inline-flex;align-items:center;gap:3px;background:#fff;color:#c43a1c;font-size:11px;font-weight:700;padding:3px 8px;border-radius:999px;box-shadow:0 1px 4px rgba(0,0,0,.12)}
+.ps{font-size:11.5px;color:var(--gold);font-weight:600;margin-top:-2px}
 .selo-prazo{display:inline-flex;align-items:center;gap:4px;background:#17140f;color:#fff;font-size:11px;font-weight:600;padding:3px 8px;border-radius:999px}
 .lj{position:absolute;left:8px;bottom:8px;background:rgba(255,255,255,.92);color:#5c574f;font-size:10.5px;font-weight:600;padding:3px 8px;border-radius:999px;border:1px solid #eee}
 .sh{position:absolute;right:8px;top:8px;width:34px;height:34px;border-radius:50%;border:0;background:rgba(255,255,255,.92);color:#17140f;display:grid;place-items:center;box-shadow:0 2px 8px rgba(0,0,0,.12)}
@@ -2934,6 +3175,7 @@ h1{font-family:var(--display);font-size:26px;line-height:1.15;letter-spacing:-.0
 .etq{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600;padding:5px 10px;border-radius:999px;background:var(--chip);color:var(--ink2)}
 .etq.ok{background:var(--oksoft);color:var(--ok)}
 .etq.al{background:var(--brandsoft);color:var(--brandink)}
+.etq.gd{background:var(--goldsoft);color:var(--gold)}
 .cupao{display:flex;align-items:center;gap:12px;width:100%;margin-top:12px;border:1.5px dashed var(--brand);background:var(--brandsoft);color:var(--brandink);border-radius:16px;padding:12px 14px;text-align:left}
 .cupao b{font-family:var(--display);font-size:18px;letter-spacing:.06em;display:block}
 .cupao small{font-size:12px;opacity:.85}
@@ -2990,6 +3232,8 @@ h1{font-family:var(--display);font-size:26px;line-height:1.15;letter-spacing:-.0
         <span class="etq">na ${esc(loja)}</span>
         <span class="etq ok">${ICO.escudo} preço conferido ${esc(carimbo(o.consultado_em))}</span>
         ${prazo ? `<span class="etq al">${ICO.relogio} ${esc(prazo)}</span>` : ""}
+        ${provaSocial(o) ? `<span class="etq gd">${esc(provaSocial(o))} na ${esc(loja)}</span>` : ""}
+        ${cliquesDaOferta(e, o.id) >= 10 ? `<span class="etq">🔥 ${milhar(cliquesDaOferta(e, o.id))} pessoas já foram ver</span>` : ""}
       </div>
       ${o.cupom ? `<button class="cupao" data-cupom="${esc(o.cupom)}">${ICO.cupom}<span><small>Cupom de desconto</small><b>${esc(o.cupom)}</b></span><span class="ac">Copiar</span></button>` : ""}
     </div>
@@ -3178,6 +3422,13 @@ summary{font-size:13.5px;color:var(--brandink);cursor:pointer;font-weight:600;pa
 .kpi.dest{background:linear-gradient(150deg,#ff8a52,#ee4d2d 55%,#c43a1c);border-color:transparent;color:#fff}
 .kpi.dest small,.kpi.dest .var{color:#fff;opacity:.95}
 .kpi.dest .var{background:rgba(255,255,255,.2)}
+/* plano para faturar */
+.plano{border-color:color-mix(in srgb,var(--gold) 35%,var(--line))}
+.prog{height:7px;border-radius:7px;background:var(--chip);overflow:hidden;margin:2px 0 6px}
+.prog i{display:block;height:100%;background:linear-gradient(90deg,var(--gold),#e7b75a);border-radius:7px}
+.passo-l{align-items:flex-start}
+.passo-l .bola{width:20px;height:20px;border-radius:50%;border:2px solid var(--line);flex:0 0 auto;margin-top:1px}
+.passo-l .b{flex:0 0 auto}
 /* ranking */
 .rank{display:flex;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--line)}
 .rank:first-of-type{border-top:0}
@@ -3415,6 +3666,139 @@ function pintar(){
   }
 }
 
+/* ---------------- plano para faturar ---------------- */
+/* O que mais faz diferença na comissão, em ordem, e se já está feito.
+   Cada passo é de graça e tem o botão que resolve. */
+function passosLucro(){
+  var cl=S.cliques.por_canal||{}, lu=S.config.lucro||{reprise:{},selecao:{}};
+  var tg=(S.conexoes.filter(function(c){return c.id==="telegram";})[0]||{}).estado==="conectado";
+  var ativas=S.ofertas.filter(function(x){return x.status==="ativa";}).length;
+  var csv=S.comissoes.ultimo_csv&&(Date.now()-S.comissoes.ultimo_csv<7*86400000);
+  return [
+    {id:"tg",ok:tg,t:"Ligar o bot do Telegram",d:"É ele que publica sozinho no canal e avisa você na hora de postar.",b:"Testar",acao:function(){irPara("conexoes");}},
+    {id:"ofertas",ok:ativas>=10,t:"Ter 10 ofertas no ar ("+ativas+" agora)",d:"Mais vitrine, mais chance de a pessoa achar o que quer. Varie os preços.",b:"Cadastrar",acao:function(){irPara("ofertas");abrirForm=true;pintar();}},
+    {id:"ig",ok:!!cl.instagram,t:"Pôr o link /ig na bio do Instagram",d:"Quem vem do Instagram passa a ser contado. Some quando chegar o 1º clique.",b:"Copiar",acao:function(bt){copiar(S.origem+"/ig",bt);}},
+    {id:"tt",ok:!!cl.tiktok,t:"Pôr o link /tt na bio do TikTok",d:"O mesmo para o TikTok.",b:"Copiar",acao:function(bt){copiar(S.origem+"/tt",bt);}},
+    {id:"reprise",ok:!!lu.reprise.ativo,t:"Ligar a reprise das campeãs",d:"Todo dia o robô traz de volta a oferta que mais deu clique ou venda e pede sua aprovação no Telegram.",b:"Ligar",acao:function(bt){salvarLucro({reprise:{ativo:true}},bt,"Reprise ligada");}},
+    {id:"selecao",ok:!!lu.selecao.ativo,t:"Ligar a seleção do dia no canal",d:"Um post por dia no @ogarimpobr com os mais procurados, cada um com o seu link.",b:"Ver e ligar",acao:function(bt){previaSelecao(bt,true);}},
+    {id:"api",ok:!!S.tem_shopee,t:"Pedir a API de afiliados da Shopee",d:"É grátis. Com ela o garimpeiro traz sozinho produtos com comissão alta, vendas e nota.",b:"Como",acao:function(){alert("No painel de afiliados da Shopee, abra Open API e peça o acesso. Quando aprovarem, cole o App ID e o Secret na Cloudflare (Settings > Variables and Secrets) como SHOPEE_APP_ID e SHOPEE_SECRET.");}},
+    {id:"csv",ok:!!csv,t:"Importar o relatório de comissões toda semana",d:"Com ele o app descobre o que vende de verdade e a reprise passa a priorizar isso.",b:"Importar",acao:function(){irPara("comissoes");}}
+  ];
+}
+function cartaoPlano(){
+  var ps=passosLucro(), feitos=ps.filter(function(p){return p.ok;}).length;
+  if(feitos===ps.length)return "";
+  var falta=ps.filter(function(p){return !p.ok;});
+  return '<div class="card plano"><h2>Plano para faturar <span class="tag gar">'+feitos+' de '+ps.length+'</span></h2>'+
+    '<div class="prog"><i style="width:'+Math.round(feitos/ps.length*100)+'%"></i></div>'+
+    falta.slice(0,4).map(function(p){
+      return '<div class="linha passo-l"><span class="bola"></span><div class="cresce"><div class="tit">'+h(p.t)+'</div><div class="sub">'+h(p.d)+'</div></div>'+
+        '<button class="b linha2" data-passo="'+p.id+'">'+h(p.b)+'</button></div>';
+    }).join("")+
+    (falta.length>4?'<p class="sub" style="margin:8px 0 0">e mais '+(falta.length-4)+' depois destes.</p>':'')+
+  '</div>';
+}
+function ligarPlano(){
+  var ps=passosLucro(), bs=document.querySelectorAll("[data-passo]");
+  for(var i=0;i<bs.length;i++)bs[i].onclick=function(){
+    var id=this.getAttribute("data-passo");
+    for(var j=0;j<ps.length;j++)if(ps[j].id===id)ps[j].acao(this);
+  };
+}
+function salvarLucro(mudanca,bt,msg){
+  var lu=S.config.lucro||{reprise:{},selecao:{}};
+  var novo={reprise:Object.assign({},lu.reprise,mudanca.reprise||{}),selecao:Object.assign({},lu.selecao,mudanca.selecao||{})};
+  if(bt){bt.disabled=true;}
+  return api("/api/config",{config:{lucro:novo}}).then(function(){toast(msg||"Salvo");return carregar();});
+}
+function previaSelecao(bt,ligar){
+  if(bt){bt.disabled=true;}
+  api("/api/lucro/selecao",{previa:true}).then(function(r){
+    if(bt)bt.disabled=false;
+    if(r.n<3){alert("A seleção precisa de pelo menos 3 ofertas prontas no ar. Hoje tem "+r.n+".");return;}
+    if(!ligar){alert(r.texto);return;}
+    if(confirm("Todo dia, no horário dos Ajustes, sai no canal um post assim:\\n\\n"+r.texto.slice(0,700)+"\\n\\nLigar?"))salvarLucro({selecao:{ativo:true}},bt,"Seleção do dia ligada");
+  });
+}
+
+/* ---------------- o que mais rende ---------------- */
+function cartaoGanhos(){
+  var g=S.comissoes.ganhos||{}, o='<div class="card"><h2>O que mais rende · 30 dias</h2>';
+  if(!S.comissoes.pedidos){
+    return o+'<p class="vazio">Importe o relatório da loja abaixo: aqui aparecem os produtos que mais deram comissão, quanto vale cada clique e de qual rede veio cada venda.</p></div>';
+  }
+  o+='<div class="kpis" style="margin-bottom:6px">'+
+     '<div class="kpi dest"><small>Comissão no período</small><b>'+money(g.total)+'</b><span class="var">'+(g.cliques||0)+' cliques</span></div>'+
+     '<div class="kpi"><small>Cada clique vale</small><b>'+(g.valor_clique?money(g.valor_clique):"—")+'</b><span class="var">'+(g.valor_clique?"média do período":"sem cliques")+'</span></div></div>';
+  if(g.valor_clique)o+='<p class="sub">Ou seja: cada 100 cliques a mais rendem cerca de '+money(g.valor_clique*100)+'.</p>';
+  if((g.produtos||[]).length){
+    var max=g.produtos[0].valor||1;
+    o+='<h3>Produtos campeões</h3>'+g.produtos.map(function(p,i){
+      return '<div class="rank"><span class="pos">'+(i+1)+'</span><div class="cresce"><div class="tit" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+h(p.nome)+'</div>'+
+        '<div class="barrinha"><i style="width:'+Math.max(6,Math.round(p.valor/max*100))+'%"></i></div>'+
+        '<div class="sub">'+p.pedidos+' pedido'+(p.pedidos>1?"s":"")+(p.id?"":" · não achei a oferta no app")+'</div></div><span class="n">'+money(p.valor)+'</span></div>';
+    }).join("");
+  }
+  var pc=g.por_canal||{}, ks=Object.keys(pc);
+  o+='<h3>De qual rede veio a venda</h3>';
+  o+=ks.length?ks.sort(function(a,b){return pc[b]-pc[a];}).map(function(k){
+      return '<div class="linha"><div class="cresce"><div class="tit">'+h(nomeCanal(k))+'</div></div><div class="tit">'+money(pc[k])+'</div></div>';
+    }).join("")
+    :'<p class="sub">O relatório não trouxe a rede da venda. Para tentar: em Ajustes › Robô do lucro, ative “marcar o canal no link da Shopee” e confira a coluna Sub_id no próximo relatório.</p>';
+  return o+'</div>';
+}
+
+/* ---------------- ajustes do robô do lucro ---------------- */
+function cartaoRoboLucro(){
+  var lu=S.config.lucro||{reprise:{},selecao:{}}, r=lu.reprise, s=lu.selecao;
+  var sub=((S.config.campanha_por_loja||{}).shopee||{});
+  var o='<div class="card"><h2>Robô do lucro</h2><p class="sub">Trabalha sozinho para vender mais, sem gastar nada.</p>';
+  o+='<h3>Reprise das campeãs</h3>';
+  o+='<div class="chk"><input type="checkbox" id="l_rep"'+(r.ativo?" checked":"")+'><span>Todo dia, trazer de volta a oferta que mais deu clique ou comissão</span></div>';
+  o+='<div class="dupla"><div><label>Repetir depois de (dias)</label><input type="number" min="2" max="60" id="l_dias" value="'+h(r.dias||7)+'"></div>'+
+     '<div><label>Quantas por dia</label><input type="number" min="1" max="5" id="l_qtd" value="'+h(r.por_dia||1)+'"></div></div>';
+  o+='<label>Hora</label><input type="time" id="l_hora" value="'+h(r.hora||"10:00")+'">';
+  o+='<p class="sub">No modo “aprovar”, ela chega no seu Telegram com o botão Aprovar. No piloto automático, entra direto na fila.</p>';
+  o+='<button class="b sec" id="l_rodar">Procurar campeãs agora</button>';
+  o+='<h3>Seleção do dia no canal</h3>';
+  o+='<div class="chk"><input type="checkbox" id="l_sel"'+(s.ativo?" checked":"")+'><span>Publicar no @ogarimpobr os mais procurados do dia</span></div>';
+  o+='<div class="dupla"><div><label>Hora</label><input type="time" id="l_shora" value="'+h(s.hora||"19:00")+'"></div>'+
+     '<div><label>Quantas ofertas</label><input type="number" min="3" max="8" id="l_sqtd" value="'+h(s.qtd||5)+'"></div></div>';
+  o+='<div class="dupla-b" style="margin-top:12px"><button class="b sec" id="l_previa">Ver prévia</button><button class="b sec" id="l_agora">Publicar agora</button></div>';
+  o+='<h3>Saber de qual rede veio a venda</h3>';
+  o+='<div class="chk"><input type="checkbox" id="l_sub"'+(sub.ativo?" checked":"")+'><span>Marcar o canal no link da Shopee (Sub_id1 = garimpo-telegram, garimpo-instagram...). Confira no próximo relatório se a coluna Sub_id veio preenchida: se vier, o app passa a dizer de qual rede veio cada venda.</span></div>';
+  o+='<button class="b" id="l_salvar">Salvar robô do lucro</button></div>';
+  return o;
+}
+function ligarRoboLucro(){
+  if(!el("l_salvar"))return;
+  el("l_salvar").onclick=function(){
+    var bt=this;bt.disabled=true;bt.textContent="Salvando...";
+    var lucro={
+      reprise:{ativo:el("l_rep").checked,dias:Number(el("l_dias").value)||7,por_dia:Number(el("l_qtd").value)||1,hora:el("l_hora").value||"10:00"},
+      selecao:{ativo:el("l_sel").checked,hora:el("l_shora").value||"19:00",qtd:Number(el("l_sqtd").value)||5}
+    };
+    var cpl=Object.assign({},S.config.campanha_por_loja||{});
+    cpl.shopee={ativo:el("l_sub").checked,param:"sub_id1"};
+    api("/api/config",{config:{lucro:lucro,campanha_por_loja:cpl}}).then(function(){toast("Robô do lucro salvo");return carregar();});
+  };
+  el("l_rodar").onclick=function(){
+    var bt=this;bt.disabled=true;bt.textContent="Procurando...";
+    api("/api/lucro/reprise",{}).then(function(r){
+      toast(r.feitas?(r.feitas+" campeã"+(r.feitas>1?"s":"")+" de volta. Veja em Campanhas."):"Nenhuma campeã pronta para voltar agora: precisa ter clique ou venda e não ter saído nos últimos dias.");
+      return carregar();
+    });
+  };
+  el("l_previa").onclick=function(){previaSelecao(this,false);};
+  el("l_agora").onclick=function(){
+    if(!confirm("Publicar agora a seleção do dia no canal @ogarimpobr?"))return;
+    var bt=this;bt.disabled=true;
+    api("/api/lucro/selecao",{}).then(function(r){
+      toast(r.ok?"Seleção publicada no canal":"Não saiu: "+(r.erro||"sem resposta"),!r.ok);return carregar();
+    });
+  };
+}
+
 /* ---------------- início ---------------- */
 function saudacao(){
   var hr=Number((S.agora||"").slice(11,13));
@@ -3438,11 +3822,12 @@ function vInicio(){
   o+='<div class="kpis">'+
     '<button class="kpi dest" data-ir="comissoes"><small>Cliques em 7 dias</small><b>'+sem+'</b>'+variacao(sem,antes)+'</button>'+
     '<button class="kpi" data-ir="comissoes"><small>Comissões · 30 dias</small><b>'+(S.comissoes.pedidos?money(ganho):"—")+'</b>'+
-      '<span class="var">'+(S.comissoes.pedidos?money(c.paga||0)+" já pagos":"importe o CSV")+'</span></button>'+
+      '<span class="var">'+(S.comissoes.pedidos?((S.comissoes.ganhos||{}).valor_clique?money(S.comissoes.ganhos.valor_clique)+" por clique":money(c.paga||0)+" já pagos"):"importe o CSV")+'</span></button>'+
     '<button class="kpi" data-ir="ofertas"><small>Ofertas no ar</small><b>'+ativas.length+'</b><span class="var">'+hoje+' clique'+(hoje===1?"":"s")+' hoje</span></button>'+
     '<button class="kpi" data-ir="agenda"><small>Na fila</small><b>'+S.fila.length+'</b><span class="var">'+(S.fila.length?"próxima "+quandoTexto(S.fila[0].quando):"fila vazia")+'</span></button>'+
   '</div>';
 
+  o+=cartaoPlano();
   o+='<div class="card"><h2>Precisa de mim '+(S.tarefas.length?'<span class="tag no">'+S.tarefas.length+'</span>':'<span class="tag ok">em dia</span>')+'</h2>';
   if(!S.tarefas.length)o+='<p class="vazio">Nada esperando por você agora. Que tal garimpar ofertas novas?</p>';
   else o+=S.tarefas.slice(0,8).map(function(t){
@@ -3482,6 +3867,7 @@ function grafico(dias){
          '<div class="legenda"><span>'+ini+'</span><span>hoje</span></div>';
 }
 function ligarInicio(){
+  ligarPlano();
   var bs=document.querySelectorAll("[data-ir]");
   for(var i=0;i<bs.length;i++)bs[i].onclick=function(){
     var nova=this.getAttribute("data-nova");
@@ -4015,7 +4401,8 @@ function cartaoCampanha(c){
     o+='<div class="cab">'+
       (of.imagem?'<img class="minifoto" src="'+h(of.imagem)+'" alt="">':'<div class="minifoto"></div>')+
       '<div class="cresce"><div class="tit">'+h(c.nome)+'</div>'+
-      '<div class="sub">'+h(precoCurto(of.preco))+' · '+h(lojaNome(of.loja))+' · '+c.canais.length+' canais</div></div>'+
+      '<div class="sub">'+h(precoCurto(of.preco))+' · '+h(lojaNome(of.loja))+' · '+c.canais.length+' canais</div>'+
+      (c.reprise?'<div class="mini"><span class="tag gar">🔁 reprise'+(c.motivo?': '+h(c.motivo):'')+'</span></div>':'')+'</div>'+
       '<span class="tag '+st+'">'+h(c.status)+'</span></div>';
 
     o+='<div class="passo">';
@@ -4501,7 +4888,8 @@ function ligarAgenda(){
 /* ---------------- comissões ---------------- */
 function vComissoes(){
   var t=S.comissoes.total, cl=S.cliques.por_canal, cc=S.cliques.por_categoria;
-  var o='<div class="card"><h2>Resumo</h2>';
+  var o=cartaoGanhos();
+  o+='<div class="card"><h2>Resumo</h2>';
   if(!S.comissoes.pedidos)o+='<p class="vazio">Nenhum relatório importado. As lojas só liberam comissão pelo painel oficial — baixe o CSV lá e cole abaixo.</p>';
   else{
     o+='<div class="linha"><div class="cresce"><div class="tit">Estimada</div><div class="sub">ainda não aprovada pela loja</div></div><div class="tit">'+money(t.estimada)+'</div></div>';
@@ -4580,7 +4968,8 @@ function ligarConexoes(){
 /* ---------------- ajustes ---------------- */
 function vAjustes(){
   var cfg=S.config;
-  var o='<div class="card"><h2>Como as publicações saem</h2>';
+  var o=cartaoRoboLucro();
+  o+='<div class="card"><h2>Como as publicações saem</h2>';
   o+='<label>Modo</label><select id="a_modo"><option value="aprovar"'+(cfg.modo==="aprovar"?" selected":"")+'>Aprovar antes de publicar</option>'+
      '<option value="auto"'+(cfg.modo==="auto"?" selected":"")+'>Piloto automático (onde eu liberar abaixo)</option></select>';
   o+='<div class="chk"><input type="checkbox" id="a_resumo"'+(cfg.resumo_diario.ativo?" checked":"")+'><span>Mandar o resumo diário no meu Telegram privado</span></div>';
@@ -4645,6 +5034,7 @@ function vAjustes(){
   return o;
 }
 function ligarAjustes(){
+  ligarRoboLucro();
   if(el("g_salvar"))el("g_salvar").onclick=function(){
     var linhas=(el("g_buscas").value||"").split(/[\\r\\n]+/);
     var buscas=[];
@@ -4716,6 +5106,11 @@ function ligarAjustes(){
 
 carregar();
 el("veu").onclick=fecharFolha;
+/* o botão do aviso no Telegram abre /app#campanhas: com o app já aberto, só o # muda */
+addEventListener("hashchange",function(){
+  var v=location.hash.slice(1);
+  if(S&&TITULOS[v]||v==="inicio"||v==="marca")irPara(v);
+});
 addEventListener("scroll",function(){el("cabeca").classList.toggle("rolou",scrollY>4);},{passive:true});
 /* voltou para o app depois de postar na rede: traz o estado novo,
    mas nunca no meio de um formulário sendo preenchido */
