@@ -1156,7 +1156,7 @@ function pecaTelegram(o, origem, config) {
 /* A mesma peça do Telegram, sem a marcação dele e com o link no corpo,
    porque fora do Telegram o link não cabe num botão. É isso que faz o
    post sair igual em todo canto. */
-function pecaPadrao(o, origem, canal) {
+function pecaPadrao(o, origem, canal, config) {
   const l = [];
   l.push("🛒 " + o.nome);
   if (o.beneficio) l.push(o.beneficio);
@@ -1170,7 +1170,8 @@ function pecaPadrao(o, origem, canal) {
   }
   l.push(`Loja: ${LOJAS[o.loja] ? LOJAS[o.loja].nome : "loja"} · conferido em ${carimbo(o.consultado_em)}`);
   l.push("");
-  l.push(linkPublicavel(origem, o, canal));
+  /* vai colado por você no WhatsApp: o link de afiliada direto, que abre a loja sem passar pelo Garimpo */
+  l.push(linkComCampanha(o, canal, config || {}));
   l.push("");
   l.push(AVISO_AFILIADA);
   return l.join("\n");
@@ -1316,10 +1317,10 @@ function montarCampanha(e, oferta, canais, origem) {
     criado_em: agora(),
     pecas: {
       telegram: { texto: pecaTelegram(oferta, origem, e.config) },
-      whatsapp: { texto: pecaPadrao(oferta, origem, "whatsapp"), lista: pecaWhatsapp(oferta) },
+      whatsapp: { texto: pecaPadrao(oferta, origem, "whatsapp", e.config), lista: pecaWhatsapp(oferta) },
       vitrine: { texto: pecaVitrine(oferta) },
-      tiktok: { ...roteiroTikTok(oferta), legenda: legendaTiktok(oferta), link: linkPublicavel(origem, oferta, "tiktok") },
-      instagram: { ...pecaInstagram(oferta), legenda: legendaInstagram(oferta), link: linkPublicavel(origem, oferta, "instagram") },
+      tiktok: { ...roteiroTikTok(oferta), legenda: legendaTiktok(oferta), link: linkComCampanha(oferta, "tiktok", e.config) },
+      instagram: { ...pecaInstagram(oferta), legenda: legendaInstagram(oferta), link: linkComCampanha(oferta, "instagram", e.config) },
     },
     agenda: [],
     resultados: {},
@@ -4127,7 +4128,11 @@ function ligarOfertas(){
   };
   var lks=document.querySelectorAll("[data-link]");
   for(var k2=0;k2<lks.length;k2++)lks[k2].onclick=function(){
-    copiar(S.origem+"/o/"+this.getAttribute("data-link"),this);
+    var id=this.getAttribute("data-link");
+    var of=S.ofertas.filter(function(x){return x.id===id;})[0];
+    var lk=linkAfiliado(of,"link");
+    if(!lk){toast("Esta oferta ainda não tem link de afiliada. Toque em Editar e cole o link.",true);return;}
+    copiar(lk,this);
   };
   var cps=document.querySelectorAll("[data-camp]");
   for(var j=0;j<cps.length;j++)cps[j].onclick=function(){
@@ -4261,7 +4266,24 @@ function ligarMarca(){
   var t=el("iratarefas");
   if(t)t.onclick=function(){view="inicio";pintar();window.scrollTo(0,0);};
 }
+/* O link de afiliada que você gerou na loja: abre direto a oferta, sem
+   passar pelo Garimpo. Se o Sub_id estiver ligado nos Ajustes, leva o
+   nome do canal, para o relatório da loja dizer de onde veio a venda. */
+function linkAfiliado(o,canal){
+  if(!o||!o.link)return "";
+  var r=(S.config.campanha_por_loja||{})[o.loja];
+  if(!r||!r.ativo||!r.param)return o.link;
+  try{
+    var u=new URL(o.link);
+    if(u.searchParams.has(r.param))return o.link;
+    u.searchParams.set(r.param,"garimpo-"+canal);
+    return u.toString();
+  }catch(e){return o.link;}
+}
 function linkDoCanal(c,canal){
+  /* sempre o link atual da oferta: se você trocar o link, a campanha acompanha */
+  var atual=linkAfiliado(ofertaDaCamp(c),canal);
+  if(atual)return atual;
   var p=c.pecas[canal];
   if(p&&p.link)return p.link;
   /* campanhas antigas: o link estava escrito no meio da legenda.
@@ -4279,8 +4301,20 @@ function linkDoCanal(c,canal){
   }
   return resto.slice(0,fim);
 }
+/* campanhas antigas levam o link do Garimpo (/ir/...) no texto: na hora
+   de copiar, ele é trocado pelo link de afiliada direto */
+function trocarLinkGarimpo(t,c,canal){
+  t=String(t||"");
+  var marca=S.origem+"/ir/", i=t.indexOf(marca);
+  if(i<0)return t;
+  var lk=linkAfiliado(ofertaDaCamp(c),canal);
+  if(!lk)return t;
+  var fim=i;
+  while(fim<t.length){var cc=t.charCodeAt(fim);if(cc===32||cc===10||cc===13||cc===9)break;fim++;}
+  return t.slice(0,i)+lk+t.slice(fim);
+}
 function legendaDoCanal(c,canal){
-  if(canal==="whatsapp")return c.pecas.whatsapp.texto;
+  if(canal==="whatsapp")return trocarLinkGarimpo(c.pecas.whatsapp.texto,c,"whatsapp");
   if(canal==="tiktok")return c.pecas.tiktok.legenda;
   return c.pecas.instagram.legenda;
 }
@@ -4516,7 +4550,7 @@ function ligarCampanhas(){
     if(p[0]==="tg")t=c.pecas.telegram.texto;
     if(p[0]==="tt")t=c.pecas.tiktok.legendas.join("\\n")+"\\n\\n"+c.pecas.tiktok.cenas.join("\\n")+"\\n\\n"+c.pecas.tiktok.chamada+"\\n"+c.pecas.tiktok.hashtags;
     if(p[0]==="ig")t=c.pecas.instagram.legenda;
-    if(p[0]==="wa")t=c.pecas.whatsapp.texto;
+    if(p[0]==="wa")t=trocarLinkGarimpo(c.pecas.whatsapp.texto,c,"whatsapp");
     if(p[0]==="wal")t=c.pecas.whatsapp.lista||c.pecas.whatsapp.texto;
     copiar(t,this);
   };
