@@ -2432,6 +2432,27 @@ async function handleApi(p, url, request, env, ctx) {
   }
 
   /* ---------- campanhas ---------- */
+  /* tira do "fora do ar": confirma o preço de hoje e, se pedido, já monta a campanha */
+  if (p === "/api/oferta/reativar") {
+    const o = e.ofertas.find((x) => x.id === corpo.id);
+    if (!o) return Response.json({ erro: "oferta não encontrada" }, { status: 404 });
+    o.status = "ativa";
+    o.na_vitrine = true;
+    o.consultado_em = agora();
+    if (o.validade && o.validade < agora()) o.validade = 0;
+    let campanha = null;
+    if (corpo.campanha) {
+      campanha = e.campanhas.find((c) => c.oferta_id === o.id && c.status === "rascunho") || null;
+      if (!campanha) {
+        campanha = montarCampanha(e, o, canaisPadrao(e, o).concat("vitrine"), url.origin);
+        e.campanhas.unshift(campanha);
+      }
+    }
+    registrar(e, "reativada", `${o.nome} voltou ao ar${campanha ? " com campanha esperando aprovação" : ""}.`);
+    await gravar(env, e);
+    return jsonOk({ ok: true, pendencias: ofertaPendencias(o, e), campanha_id: campanha ? campanha.id : "" });
+  }
+
   if (p === "/api/campanha/criar") {
     const o = e.ofertas.find((x) => x.id === corpo.oferta_id);
     if (!o) return Response.json({ erro: "oferta não encontrada" }, { status: 404 });
@@ -3951,12 +3972,14 @@ var ABAS_OF=[
   ["falta","Falta algo","no","Estas ainda não podem ir ao ar. Toque em Resolver e complete o que falta."],
   ["prontas","Prontas","al","Tudo certo e já na vitrine, mas ainda não divulgadas nas redes."],
   ["publicadas","Publicadas","ok","Já saíram nas redes. Divulgue de novo as que dão clique."],
-  ["fora","Fora do ar","","Pausadas ou com a validade vencida. Não aparecem na vitrine."]
+  ["fora","Fora do ar","","Pausadas ou com a validade vencida. Confira o preço e traga de volta com um toque."]
 ];
 var abaOf=null;
 function grupoOferta(x){
-  if(x.status!=="ativa")return "fora";
+  /* rascunho do garimpeiro não está fora do ar: falta completar ou aprovar */
+  if(x.status!=="ativa"&&x.status!=="rascunho")return "fora";
   if((x.pendencias||[]).length)return "falta";
+  if(x.status==="rascunho")return "prontas";
   if(x.divulgacao&&x.divulgacao.ultima)return "publicadas";
   return "prontas";
 }
@@ -3997,6 +4020,8 @@ function cartaoOferta(x){
       '<button class="b" data-vercamp="1">Ver e aprovar</button></div>';
     else if(cp&&cp.tipo==="postar")o+='<div class="estado pronta"><b>Falta você postar no '+h(cp.canais.map(nomeCanal).join(" e "))+'</b>'+
       '<button class="b" data-vercamp="1">Postar agora</button></div>';
+    else if(x.status==="rascunho")o+='<div class="estado pronta"><b>Rascunho completo</b>Entra na vitrine e nas redes quando você aprovar a campanha.'+
+      '<button class="b" data-camp="'+h(x.id)+'">Criar campanha</button></div>';
     else o+='<div class="estado pronta"><b>Pronta e na vitrine</b>Ainda não foi divulgada nas redes.'+
       '<button class="b" data-camp="'+h(x.id)+'">Criar campanha</button></div>';
   }else if(g==="publicadas"){
@@ -4005,7 +4030,12 @@ function cartaoOferta(x){
       (cp?'<div class="sub" style="margin-top:4px">'+(cp.tipo==="aprovar"?"Tem campanha nova esperando aprovação.":"Falta postar no "+h(cp.canais.map(nomeCanal).join(" e "))+".")+'</div>':'')+
       '</div>';
   }else{
-    o+='<div class="estado fora"><b>Fora do ar</b>'+(x.status==="vencida"?"A validade do preço venceu. Confira o preço e salve de novo.":"Não aparece na vitrine.")+'</div>';
+    var cf=campanhaDaOferta(x.id);
+    o+='<div class="estado fora"><b>Fora do ar</b>'+(x.status==="vencida"?"A validade do preço venceu. Confira na loja se ainda está "+h(precoCurto(x.preco))+".":"Pausada: não aparece na vitrine.")+
+      (cf&&cf.tipo==="aprovar"
+        ?'<button class="b" data-vercamp="1">Ver e aprovar campanha</button>'
+        :'<button class="b" data-reativar="'+h(x.id)+'|1">Voltar ao ar e divulgar</button>')+
+      '<button class="b sec" data-reativar="'+h(x.id)+'|0" style="margin-top:8px">Só voltar para a vitrine</button></div>';
   }
   if(x.preco_novo)o+='<div class="aviso">A loja está com '+h(precoCurto(x.preco_novo))+' agora. Sua oferta diz '+h(precoCurto(x.preco))+'.'+
     '<button class="b" data-preco="'+h(x.id)+'" style="margin-top:8px">Aceitar '+h(precoCurto(x.preco_novo))+'</button></div>';
@@ -4171,6 +4201,22 @@ function ligarOfertas(){
     abaOf=this.getAttribute("data-aba");
     if(el("of_q"))el("of_q").value="";
     pintar();
+  };
+  var rts=document.querySelectorAll("[data-reativar]");
+  for(var f4=0;f4<rts.length;f4++)rts[f4].onclick=function(){
+    var pr=this.getAttribute("data-reativar").split("|"), comCamp=pr[1]==="1";
+    var of=S.ofertas.filter(function(x){return x.id===pr[0];})[0];
+    if(!of)return;
+    if(!confirm("Conferiu na loja? O preço continua "+precoCurto(of.preco)+"?\\n\\nSe mudou, toque em Cancelar e use Editar para corrigir antes."))return;
+    var bt=this;bt.disabled=true;bt.textContent="Voltando ao ar...";
+    api("/api/oferta/reativar",{id:pr[0],campanha:comCamp}).then(function(r){
+      if(r.pendencias&&r.pendencias.length){
+        abaOf="falta";toast("De volta, mas antes de publicar falta: "+r.pendencias.join("; "),true);return carregar();
+      }
+      if(comCamp){toast("De volta ao ar. Agora é só aprovar a campanha.");view="campanhas";}
+      else toast("De volta à vitrine");
+      return carregar().then(function(){window.scrollTo(0,0);});
+    });
   };
   var vcs=document.querySelectorAll("[data-vercamp]");
   for(var f3=0;f3<vcs.length;f3++)vcs[f3].onclick=function(){irPara("campanhas");};
