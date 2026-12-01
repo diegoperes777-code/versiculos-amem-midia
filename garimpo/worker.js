@@ -3436,7 +3436,8 @@ function cartaoCampanha(c){
       if(faltam.length){
         o+='<p class="frase">Falta você postar em '+h(faltam.map(nomeCanal).join(" e "))+'. A peça já está pronta:</p>';
         o+='<div class="acoes"><button class="b linha2 sec" data-story="'+c.id+'">Baixar Story</button>'+
-           '<button class="b linha2 sec" data-cp="tg|'+c.id+'">Copiar texto</button></div>';
+           '<button class="b linha2 sec" data-cp="tg|'+c.id+'">Copiar texto</button>'+
+           '<button class="b linha2 sec" data-link2="'+c.id+'|'+faltam[0]+'">Copiar link</button></div>';
         o+=faltam.map(function(x){
           return '<div class="canalpend"><div class="cresce"><b>'+nomeCanal(x)+'</b>'+
             '<div class="sub2">foto, descrição e link, igual ao Telegram</div></div>'+
