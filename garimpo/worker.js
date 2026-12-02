@@ -103,6 +103,14 @@ export default {
   /* roda com o app fechado, se o Cron Trigger estiver ligado */
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
+      /* o plano grátis permite 50 chamadas externas por execução: as
+         passadas se alternam entre a fila/supervisor e a Lista Garimpo */
+      const passada = Math.floor(new Date(event.scheduledTime || Date.now()).getUTCMinutes() / 5);
+      if (passada % 2 === 1) {
+        const estado = await ler(env);
+        await roboRede(env, estado.config.origem || "");
+        return;
+      }
       await processarFila(env);
       await rotinaSupervisor(env);
     })().catch(() => {}));
@@ -405,7 +413,7 @@ async function handleSetup(url, env) {
   if (url.searchParams.get("key") !== chave) {
     return new Response("Chave inválida.", { status: 403 });
   }
-  const r = await tg(env, "setWebhook", { url: url.origin + "/tg", allowed_updates: ["message", "callback_query"] });
+  const r = await tg(env, "setWebhook", { url: url.origin + "/tg", allowed_updates: ["message", "callback_query", "my_chat_member"] });
   const info = await tg(env, "getWebhookInfo", {});
   return jsonOk({ setWebhook: r, webhook: info });
 }
@@ -2055,6 +2063,294 @@ async function roboSelecao(env, e, forcado) {
   return { ok: false, erro: (r && r.description) || "sem resposta" };
 }
 
+/* =======================================================================
+   LISTA GARIMPO — rede de divulgação entre canais e grupos
+   Quem quer divulgar o próprio canal coloca o bot como administrador.
+   Nos horários combinados o bot publica, em cada participante, uma lista
+   com os outros (o @ogarimpobr sempre em primeiro). Tudo de graça: roda
+   no plano grátis da Cloudflare e na API do Telegram.
+   ======================================================================= */
+
+const CHAVE_REDE = "rede";
+const CATS_REDE = [
+  ["achadinhos", "🛍️", "Achadinhos e ofertas"],
+  ["cristao", "🙏", "Cristão e fé"],
+  ["entretenimento", "🎬", "Entretenimento"],
+  ["noticias", "📰", "Notícias"],
+  ["educacao", "📚", "Educação e cursos"],
+  ["outros", "✨", "Outros"],
+];
+const PERMS_REDE = "post_messages+edit_messages+delete_messages+invite_users";
+/* por rodada do cron: cada canal gasta até 3 chamadas e o plano grátis
+   permite 50 por execução, junto com o resto do robô */
+const REDE_POR_PASSADA = 8;
+
+function redeVazia() {
+  return {
+    chats: {},
+    config: { ativo: true, horarios: ["10:00", "20:00"], apagar_horas: 6, por_lista: 12, no_meu_canal: false, minimo_membros: 0 },
+    rodada: "", fila: [], bot: "", webhook_v: 0, meu: {}, listas: 0,
+  };
+}
+async function lerRede(env) {
+  const base = redeVazia();
+  if (!env.DB) return base;
+  try {
+    const r = JSON.parse((await env.DB.get(CHAVE_REDE)) || "null");
+    if (r) return { ...base, ...r, config: { ...base.config, ...(r.config || {}) }, chats: r.chats || {}, fila: r.fila || [], meu: r.meu || {} };
+  } catch {}
+  return base;
+}
+async function gravarRede(env, r) {
+  if (!env.DB) return;
+  try { await env.DB.put(CHAVE_REDE, JSON.stringify(r)); } catch {}
+}
+async function nomeDoBot(env, r) {
+  if (r.bot) return r.bot;
+  const m = await tg(env, "getMe", {});
+  if (m && m.ok && m.result) r.bot = m.result.username || "";
+  return r.bot;
+}
+function linkBot(r, sufixo) { return r.bot ? `https://t.me/${r.bot}${sufixo || ""}` : ""; }
+function catRede(slug) { return CATS_REDE.find((c) => c[0] === slug) || null; }
+function embaralhar(a) {
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+}
+function textoRegras(r) {
+  const hs = (r.config.horarios || []).join(" e ") || "nos horários combinados";
+  return [
+    "🚀 Lista Garimpo — divulgue seu canal ou grupo de graça",
+    "",
+    "Como funciona:",
+    "1️⃣ Me adicione como administrador no seu canal ou grupo, com permissão para publicar, apagar mensagens e convidar usuários (os botões abaixo já pedem isso).",
+    "2️⃣ Pronto! Seu canal entra na lista e aparece nos outros canais e grupos parceiros.",
+    `3️⃣ Em troca, eu publico a lista no seu canal às ${hs}` + (r.config.apagar_horas ? ` e apago ${r.config.apagar_horas}h depois.` : "."),
+    "",
+    "Para sair, é só me remover de administrador.",
+    "",
+    "🛍️ Também tenho achadinhos: mande OFERTAS ou o nome de um produto.",
+  ].join("\n");
+}
+async function menuRede(env, chatId) {
+  const r = await lerRede(env);
+  const tinha = r.bot;
+  await nomeDoBot(env, r);
+  if (!tinha && r.bot) await gravarRede(env, r);
+  const botoes = [];
+  if (r.bot) {
+    botoes.push([{ text: "➕ Adicionar ao meu canal", url: linkBot(r, "?startchannel=true&admin=" + PERMS_REDE) }]);
+    botoes.push([{ text: "➕ Adicionar ao meu grupo", url: linkBot(r, "?startgroup=true&admin=" + PERMS_REDE) }]);
+  }
+  botoes.push([{ text: "📋 Meus canais na lista", callback_data: "rm" }]);
+  botoes.push([{ text: "🛍️ Ver os achadinhos do Garimpo", url: "https://t.me/" + CANAL.replace("@", "") }]);
+  return tg(env, "sendMessage", { chat_id: chatId, text: textoRegras(r), reply_markup: { inline_keyboard: botoes }, disable_web_page_preview: true });
+}
+
+/* o bot foi adicionado, promovido, rebaixado ou removido de um chat */
+async function redeMudouMembro(env, up) {
+  const chat = up.chat || {}, novo = up.new_chat_member || {}, quem = up.from || {};
+  if (!["channel", "supergroup", "group"].includes(chat.type)) return;
+  const id = String(chat.id);
+  const r = await lerRede(env);
+  const { admin } = seg(env);
+
+  if (novo.status !== "administrator") {
+    const c = r.chats[id];
+    if (c && c.ativo) {
+      c.ativo = false; c.saiu_em = agora(); c.problema = "o bot deixou de ser administrador";
+      await gravarRede(env, r);
+      if (c.dono_id) await tg(env, "sendMessage", { chat_id: c.dono_id, text: `O ${c.titulo} saiu da Lista Garimpo porque eu deixei de ser administrador lá. Para voltar, é só me adicionar de novo como administrador.` });
+    } else if (novo.status === "member" && quem.id) {
+      await tg(env, "sendMessage", { chat_id: String(quem.id), text: `Entrei no ${chat.title || "chat"}, mas como membro comum. Para participar da Lista Garimpo, me promova a administrador com permissão para publicar e convidar usuários.` });
+    }
+    return;
+  }
+  if (r.chats[id] && r.chats[id].bloqueado) return;
+
+  const podePublicar = chat.type !== "channel" || novo.can_post_messages !== false;
+  let link = chat.username ? "https://t.me/" + chat.username : "";
+  if (!link) {
+    const inv = await tg(env, "exportChatInviteLink", { chat_id: id });
+    if (inv && inv.ok) link = inv.result;
+  }
+  const cnt = await tg(env, "getChatMemberCount", { chat_id: id });
+  const antigo = r.chats[id] || {};
+  const problema = !podePublicar ? "sem permissão para publicar" : (!link ? "sem link público nem permissão para convidar" : "");
+  r.chats[id] = {
+    ...antigo, id, titulo: chat.title || "Sem nome", tipo: chat.type, username: chat.username || "", link,
+    membros: cnt && cnt.ok ? cnt.result : (antigo.membros || 0),
+    dono_id: String(quem.id || antigo.dono_id || ""), dono_nome: quem.first_name || antigo.dono_nome || "",
+    categoria: antigo.categoria || "", ativo: !problema, problema,
+    entrou_em: antigo.entrou_em || agora(), erro: "",
+  };
+  await gravarRede(env, r);
+  const c = r.chats[id];
+  if (c.dono_id) {
+    if (problema) {
+      await tg(env, "sendMessage", { chat_id: c.dono_id, text: `Quase lá! O ${c.titulo} ainda não entrou na Lista Garimpo: ${problema}. Me dê essas permissões de administrador e ele entra sozinho.` });
+    } else {
+      await tg(env, "sendMessage", {
+        chat_id: c.dono_id,
+        text: `✅ ${c.titulo} entrou na Lista Garimpo!\n\nEle já aparece nas listas dos canais e grupos parceiros, e a lista é publicada aí às ${(r.config.horarios || []).join(" e ")}.\n\nDe que assunto é o seu canal? Assim ele aparece primeiro para quem gosta do tema:`,
+        reply_markup: { inline_keyboard: CATS_REDE.map((k) => [{ text: k[1] + " " + k[2], callback_data: `rc:${id}:${k[0]}` }]) },
+      });
+    }
+  }
+  if (admin && String(quem.id) !== admin) {
+    await tg(env, "sendMessage", { chat_id: admin, text: `🆕 ${problema ? "Tentou entrar" : "Entrou"} na Lista Garimpo: ${c.titulo} (${milhar(c.membros || 0)} membros)${problema ? " — " + problema : ""}` });
+  }
+}
+
+function montarLista(r, alvoId) {
+  const cfg = r.config, alvo = r.chats[alvoId] || {};
+  const todos = Object.values(r.chats).filter((c) => c.ativo && !c.bloqueado && c.link && c.id !== alvoId && (c.membros || 0) >= (Number(cfg.minimo_membros) || 0));
+  const mesma = embaralhar(todos.filter((c) => alvo.categoria && c.categoria === alvo.categoria));
+  const outras = embaralhar(todos.filter((c) => !mesma.includes(c)));
+  const escolhidos = [...mesma, ...outras].slice(0, Math.max(3, Math.min(20, Number(cfg.por_lista) || 12)));
+  const botoes = [];
+  if (alvoId !== CANAL) botoes.push([{ text: "🛍️ Garimpo · Achadinhos do dia", url: "https://t.me/" + CANAL.replace("@", "") }]);
+  for (const c of escolhidos) {
+    const k = catRede(c.categoria);
+    const nome = c.titulo.length > 32 ? c.titulo.slice(0, 31) + "…" : c.titulo;
+    botoes.push([{ text: `${k ? k[1] : "📢"} ${nome}${c.membros ? " · " + milhar(c.membros) : ""}`, url: c.link }]);
+  }
+  if (r.bot) botoes.push([{ text: "➕ Coloque seu canal nesta lista", url: linkBot(r, "?start=lista") }]);
+  const texto = "🚀 LISTA GARIMPO\n\nCanais e grupos parceiros escolhidos para você. Toque para entrar 👇";
+  return { texto, botoes, qtd: escolhidos.length };
+}
+
+async function enviarListaPara(env, r, id) {
+  const meu = id === CANAL;
+  const c = meu ? r.meu : r.chats[id];
+  if (!c || (!meu && (!c.ativo || c.bloqueado))) return;
+  if (c.ultima_msg) { await tg(env, "deleteMessage", { chat_id: id, message_id: c.ultima_msg }); c.ultima_msg = 0; }
+  const l = montarLista(r, id);
+  if (meu && !l.qtd) return;               // no seu canal só vale a pena com parceiros
+  const res = await tg(env, "sendMessage", { chat_id: id, text: l.texto, reply_markup: { inline_keyboard: l.botoes }, disable_web_page_preview: true });
+  if (res && res.ok) {
+    c.ultima_msg = res.result.message_id; c.ultima_em = agora(); c.envios = (c.envios || 0) + 1; c.erro = "";
+    r.listas = (r.listas || 0) + 1;
+    if (!meu) {
+      const cnt = await tg(env, "getChatMemberCount", { chat_id: id });
+      if (cnt && cnt.ok) c.membros = cnt.result;
+    }
+    return;
+  }
+  c.erro = (res && res.description) || "falha no envio";
+  if (!meu && /kicked|not found|rights|forbidden|administrator|deactivated|upgraded/i.test(c.erro)) {
+    c.ativo = false; c.problema = c.erro;
+    if (c.dono_id) await tg(env, "sendMessage", { chat_id: c.dono_id, text: `Não consegui publicar a Lista Garimpo no ${c.titulo} (${c.erro}). Ele saiu da lista até eu voltar a ter permissão de administrador.` });
+  }
+}
+
+/* roda a cada 5 minutos junto com o resto do robô */
+async function roboRede(env, origem) {
+  if (!env.DB || !seg(env).token) return;
+  const r = await lerRede(env);
+  let mudou = false;
+  /* o Telegram só avisa que o bot entrou num canal se o webhook pedir isso */
+  if ((r.webhook_v || 0) < 2 && origem) {
+    const w = await tg(env, "setWebhook", { url: origem + "/tg", allowed_updates: ["message", "callback_query", "my_chat_member"] });
+    if (w && w.ok) { r.webhook_v = 2; mudou = true; }
+  }
+  /* a apresentação do bot ("O que este bot pode fazer?") e o menu de comandos */
+  if ((r.perfil_v || 0) < 1) {
+    await tg(env, "setMyDescription", { description:
+      "🚀 Quer ganhar membros para seu canal ou grupo de forma 100% grátis e automática? Você está no lugar certo!\n\n" +
+      "👥 Entre na Lista Garimpo: seu canal aparece nos canais parceiros e você descobre canais que combinam com você.\n\n" +
+      "🛍️ E ainda tem achadinhos com preço conferido todo dia." });
+    await tg(env, "setMyShortDescription", { short_description: "Divulgue seu canal ou grupo de graça na Lista Garimpo 🚀 e veja os achadinhos do dia." });
+    await tg(env, "setMyCommands", { commands: [
+      { command: "start", description: "Divulgar meu canal ou grupo" },
+      { command: "lista", description: "Lista Garimpo: como entrar" },
+    ] });
+    r.perfil_v = 1; mudou = true;
+  }
+  if (!r.bot) { await nomeDoBot(env, r); if (r.bot) mudou = true; }
+  const cfg = r.config;
+  if (cfg.ativo) {
+    const devida = (cfg.horarios || []).filter((x) => x <= horaLocal()).sort().pop();
+    const chave = devida ? dataLocalISO() + " " + devida : "";
+    if (chave && r.rodada !== chave && !String(r.rodada).startsWith("manual " + dataLocalISO() + " " + devida)) {
+      r.rodada = chave;
+      r.fila = Object.values(r.chats).filter((c) => c.ativo && !c.bloqueado).map((c) => c.id);
+      if (cfg.no_meu_canal) r.fila.push(CANAL);
+      mudou = true;
+    }
+  }
+  /* manda um pedaço da fila por passada */
+  let feitos = 0;
+  while (r.fila.length && feitos < REDE_POR_PASSADA) {
+    await enviarListaPara(env, r, r.fila.shift());
+    feitos++; mudou = true;
+  }
+  /* apaga as listas antigas no prazo combinado */
+  if (cfg.apagar_horas > 0 && feitos < REDE_POR_PASSADA) {
+    const limite = agora() - cfg.apagar_horas * 3600000;
+    const alvos = [...Object.values(r.chats), ...(r.meu.ultima_msg ? [{ ...r.meu, id: CANAL, _meu: true }] : [])]
+      .filter((c) => c.ultima_msg && c.ultima_em < limite).slice(0, REDE_POR_PASSADA - feitos);
+    for (const c of alvos) {
+      await tg(env, "deleteMessage", { chat_id: c.id, message_id: c.ultima_msg });
+      if (c._meu) r.meu.ultima_msg = 0; else r.chats[c.id].ultima_msg = 0;
+      mudou = true;
+    }
+  }
+  if (mudou) await gravarRede(env, r);
+}
+
+/* botões da lista no chat privado com o dono do canal */
+async function handleBotaoRede(env, cq) {
+  const quem = String(cq.from && cq.from.id);
+  const { admin } = seg(env);
+  const dados = String(cq.data || "");
+  const responder = (t) => tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: t || "" });
+  const r = await lerRede(env);
+  const pode = (c) => c && (c.dono_id === quem || quem === admin);
+
+  if (dados === "rm") {
+    const meus = Object.values(r.chats).filter((c) => c.dono_id === quem || quem === admin);
+    await responder("");
+    if (!meus.length) {
+      await tg(env, "sendMessage", { chat_id: quem, text: "Você ainda não tem canal na Lista Garimpo. Toque em “Adicionar ao meu canal” na mensagem acima." });
+      return;
+    }
+    for (const c of meus.slice(0, 10)) {
+      const k = catRede(c.categoria);
+      await tg(env, "sendMessage", {
+        chat_id: quem,
+        text: `${c.ativo ? "✅" : "⏸️"} ${c.titulo}\n${milhar(c.membros || 0)} membros · ${k ? k[2] : "sem categoria"}\n${c.ativo ? "Na lista. Listas publicadas aí: " + (c.envios || 0) : "Fora da lista: " + (c.problema || "pausado")}`,
+        reply_markup: { inline_keyboard: [[{ text: "🏷️ Trocar categoria", callback_data: "rk:" + c.id }, { text: "🚪 Sair da lista", callback_data: "rs:" + c.id }]] },
+      });
+    }
+    return;
+  }
+  const [acao, id, cat] = dados.split(":");
+  const c = r.chats[id];
+  if (!pode(c)) return responder("Só quem cadastrou o canal pode mexer nele.");
+  if (acao === "rk") {
+    await responder("");
+    await tg(env, "sendMessage", { chat_id: quem, text: `Qual é o assunto do ${c.titulo}?`, reply_markup: { inline_keyboard: CATS_REDE.map((k) => [{ text: k[1] + " " + k[2], callback_data: `rc:${id}:${k[0]}` }]) } });
+    return;
+  }
+  if (acao === "rc" && catRede(cat)) {
+    c.categoria = cat;
+    await gravarRede(env, r);
+    await responder("Categoria salva");
+    if (cq.message) await tg(env, "editMessageReplyMarkup", { chat_id: quem, message_id: cq.message.message_id, reply_markup: { inline_keyboard: [[{ text: "✅ " + catRede(cat)[2], callback_data: "x:0" }]] } });
+    return;
+  }
+  if (acao === "rs") {
+    c.ativo = false; c.problema = "saiu por vontade do dono";
+    await gravarRede(env, r);
+    await tg(env, "leaveChat", { chat_id: id });
+    await responder("Saiu da lista");
+    await tg(env, "sendMessage", { chat_id: quem, text: `Pronto, o ${c.titulo} saiu da Lista Garimpo e eu deixei o canal. Se quiser voltar, me adicione de novo.` });
+    return;
+  }
+  return responder("");
+}
+
 /* lê de novo a página do produto só para comparar o preço */
 async function conferirPreco(link) {
   try {
@@ -2111,14 +2407,27 @@ async function handleTelegram(request, env, ctx) {
   try { up = await request.json(); } catch { return new Response("ok"); }
   const { admin } = seg(env);
 
+  if (up.my_chat_member) {
+    await redeMudouMembro(env, up.my_chat_member);
+    return new Response("ok");
+  }
   if (up.callback_query) {
-    await handleBotao(env, up.callback_query, admin);
+    if (/^r[mskc](:|$)/.test(String(up.callback_query.data || ""))) await handleBotaoRede(env, up.callback_query);
+    else await handleBotao(env, up.callback_query, admin);
     return new Response("ok");
   }
   const msg = up.message;
   if (!msg || !msg.chat) return new Response("ok");
+  /* em grupo e canal o bot só publica a lista: nunca responde às conversas */
+  if (msg.chat.type !== "private") return new Response("ok");
   const chatId = String(msg.chat.id);
   const texto = String(msg.text || "").trim();
+
+  /* /start, /lista e o botão "Coloque seu canal nesta lista" abrem a Lista Garimpo */
+  if (/^\/(start|lista)\b/i.test(texto) && (chatId !== admin || /lista/i.test(texto))) {
+    await menuRede(env, chatId);
+    return new Response("ok");
+  }
 
   if (chatId !== admin) {
     await atendimento(env, chatId, texto, msg);
@@ -2589,6 +2898,39 @@ async function handleApi(p, url, request, env, ctx) {
     await gravar(env, e);
     if (soltos && ctx && ctx.waitUntil) ctx.waitUntil(processarFila(env));
     return jsonOk({ ok: true, config: e.config, soltos });
+  }
+  /* ---------- Lista Garimpo ---------- */
+  if (p.startsWith("/api/rede")) {
+    const r = await lerRede(env);
+    if (p === "/api/rede/config") {
+      const c = corpo.config || {};
+      r.config = { ...r.config, ...c, horarios: Array.isArray(c.horarios) && c.horarios.length ? c.horarios.sort() : r.config.horarios };
+      await gravarRede(env, r);
+    } else if (p === "/api/rede/chat") {
+      const c = r.chats[String(corpo.id)];
+      if (c) {
+        c.bloqueado = !!corpo.bloqueado;
+        if (c.bloqueado) { c.ativo = false; c.problema = "bloqueado"; }
+        else if (c.problema === "bloqueado") { c.ativo = true; c.problema = ""; }
+        await gravarRede(env, r);
+      }
+    } else if (p === "/api/rede/enviar") {
+      await nomeDoBot(env, r);
+      r.rodada = "manual " + dataLocalISO() + " " + horaLocal();
+      r.fila = Object.values(r.chats).filter((c) => c.ativo && !c.bloqueado).map((c) => c.id);
+      if (r.config.no_meu_canal) r.fila.push(CANAL);
+      let enviados = 0;
+      while (r.fila.length && enviados < REDE_POR_PASSADA) { await enviarListaPara(env, r, r.fila.shift()); enviados++; }
+      await gravarRede(env, r);
+      return jsonOk({ ok: true, enviados, fila: r.fila.length });
+    }
+    const antes = r.bot;
+    await nomeDoBot(env, r);
+    if (r.bot && !antes) await gravarRede(env, r);
+    return jsonOk({
+      config: r.config, bot: r.bot, convite: linkBot(r, "?start=lista"), listas: r.listas || 0, fila: r.fila.length,
+      chats: Object.values(r.chats).sort((a, b) => (b.ativo - a.ativo) || (b.membros || 0) - (a.membros || 0)),
+    });
   }
   if (p === "/api/lucro/reprise") {
     const r = await roboReprise(env, e, true);
@@ -3587,7 +3929,7 @@ var REDES=[
 var CANAIS=[["telegram","Telegram"],["vitrine","Vitrine"],["instagram","Instagram"],["tiktok","TikTok"],["whatsapp","WhatsApp"]];
 var MANUAIS={instagram:1,tiktok:1,whatsapp:1};
 var garimpoResultado=null, dicaPostagem=null;
-var view=(["marca","inicio","ofertas","campanhas","agenda","vitrine","comissoes","conexoes","ajustes"].indexOf(location.hash.slice(1))>=0)?location.hash.slice(1):"marca", S=null, editando=null, rascunho=null, abrirForm=false, detalhesPuxados={};
+var view=(["lista","marca","inicio","ofertas","campanhas","agenda","vitrine","comissoes","conexoes","ajustes"].indexOf(location.hash.slice(1))>=0)?location.hash.slice(1):"marca", S=null, editando=null, rascunho=null, abrirForm=false, detalhesPuxados={};
 
 var K=new URLSearchParams(location.search).get("k")||"";
 try{ if(K) localStorage.setItem("garimpo_k",K); else K=localStorage.getItem("garimpo_k")||""; }catch(e){}
@@ -3637,7 +3979,7 @@ function telaEntrar(msg){
 /* ---------------- navegação ---------------- */
 /* cinco atalhos embaixo, ao alcance do polegar; o resto fica no "Mais" */
 var NAV=[["marca","Marca"],["inicio","Início"],["ofertas","Ofertas"],["campanhas","Campanhas"],["mais","Mais"]];
-var MAIS=[["agenda","Calendário"],["vitrine","Vitrine"],["comissoes","Comissões"],["conexoes","Conexões"],["ajustes","Ajustes"]];
+var MAIS=[["lista","Lista"],["agenda","Calendário"],["vitrine","Vitrine"],["comissoes","Comissões"],["conexoes","Conexões"],["ajustes","Ajustes"]];
 /* as tarefas do servidor usam nomes antigos de tela */
 var TELA={produtos:"ofertas",calendario:"agenda"};
 function svg(d){return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">'+d+'</svg>';}
@@ -3647,6 +3989,7 @@ var IC={
   ofertas:svg('<path d="M3 12V4h8l10 10-8 8z"/><circle cx="7.5" cy="8.5" r="1.5"/>'),
   campanhas:svg('<path d="M4 10v4l11 5V5z"/><path d="M15 9a3 3 0 0 1 0 6"/><path d="M7 15v4"/>'),
   mais:svg('<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>'),
+  lista:svg('<path d="M5 15c-1.5 1-2 3.5-2 6 2.5 0 5-.5 6-2"/><path d="M9 18 6 15c1-4 4.5-9.5 12-12-.5 7.5-6 11-10 12z"/><circle cx="14.5" cy="9.5" r="1.5"/>'),
   agenda:svg('<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4"/>'),
   vitrine:svg('<path d="M4 9 5.5 4h13L20 9"/><path d="M4 9h16v2a3 3 0 0 1-5.3 2 3 3 0 0 1-5.4 0A3 3 0 0 1 4 11z"/><path d="M5 13v7h14v-7"/>'),
   comissoes:svg('<rect x="2" y="6" width="20" height="13" rx="3"/><circle cx="12" cy="12.5" r="2.5"/><path d="M6 10v5M18 10v5"/>'),
@@ -3672,7 +4015,8 @@ function toast(t,erro){
 window.alert=function(t){toast(String(t==null?"":t));};
 
 function irPara(v){
-  view=TELA[v]||v;abrirForm=false;editando=null;
+  view=TELA[v]||v;
+  if(view==="lista")REDE=null;abrirForm=false;editando=null;
   fecharFolha();pintar();window.scrollTo(0,0);
 }
 function contaCampanhas(){
@@ -3728,6 +4072,7 @@ var TITULOS={
     var c={falta:0,publicadas:0};S.ofertas.forEach(function(x){var g=grupoOferta(x);if(c[g]!==undefined)c[g]++;});
     return ["Ofertas",S.ofertas.length+" no total · "+c.publicadas+" publicada"+(c.publicadas===1?"":"s")+(c.falta?" · "+c.falta+" com algo faltando":"")];},
   campanhas:function(){var n=contaCampanhas();return ["Campanhas",n?n+" esperando um passo seu":"tudo em dia"];},
+  lista:function(){return ["Lista Garimpo","divulgação entre canais e grupos do Telegram"];},
   agenda:function(){return ["Calendário",S.fila.length+" na fila · hora de "+S.fuso];},
   vitrine:function(){return ["Vitrine","como o cliente vê"];},
   comissoes:function(){return ["Comissões",S.comissoes.pedidos?S.comissoes.pedidos+" pedidos importados":"importe o relatório da loja"];},
@@ -3736,7 +4081,7 @@ var TITULOS={
 };
 function pintar(){
   pintarTabs(); pintarPausa();
-  var f={inicio:vInicio,vitrine:vVitrine,ofertas:vOfertas,campanhas:vCampanhas,agenda:vAgenda,comissoes:vComissoes,marca:vMarca,conexoes:vConexoes,ajustes:vAjustes}[view];
+  var f={lista:vLista,inicio:vInicio,vitrine:vVitrine,ofertas:vOfertas,campanhas:vCampanhas,agenda:vAgenda,comissoes:vComissoes,marca:vMarca,conexoes:vConexoes,ajustes:vAjustes}[view];
   if(!f){view="inicio";f=vInicio;}
   var t=TITULOS[view]&&!(view==="ofertas"&&(abrirForm||editando))?TITULOS[view]():null;
   el("app").innerHTML=(t?'<div class="titulo">'+h(t[0])+'<small>'+h(t[1])+'</small></div>':'')+f();
@@ -3749,6 +4094,7 @@ function pintar(){
   if(f===vAjustes)ligarAjustes();
   if(f===vInicio)ligarInicio();
   if(f===vVitrine)ligarVitrine();
+  if(f===vLista)ligarLista();
   var bio=el("bio");
   if(bio&&S){
     var ativas=S.ofertas.filter(function(x){return x.status==="ativa";}).length;
@@ -3886,6 +4232,80 @@ function ligarRoboLucro(){
     api("/api/lucro/selecao",{}).then(function(r){
       toast(r.ok?"Seleção publicada no canal":"Não saiu: "+(r.erro||"sem resposta"),!r.ok);return carregar();
     });
+  };
+}
+
+/* ---------------- Lista Garimpo (rede de divulgação) ---------------- */
+var REDE=null, CATS_REDE={achadinhos:"🛍️ Achadinhos",cristao:"🙏 Cristão",entretenimento:"🎬 Entretenimento",noticias:"📰 Notícias",educacao:"📚 Educação",outros:"✨ Outros"};
+function carregarRede(){
+  return api("/api/rede").then(function(r){REDE=r;if(view==="lista")pintar();});
+}
+function vLista(){
+  if(!REDE){carregarRede();return '<div class="carregando"><div class="skel" style="height:120px"></div><div class="skel" style="height:220px"></div></div>';}
+  var R=REDE, cfg=R.config, ativos=R.chats.filter(function(c){return c.ativo&&!c.bloqueado;});
+  var alcance=ativos.reduce(function(s,c){return s+(c.membros||0);},0);
+  var o='<div class="kpis">'+
+    '<div class="kpi dest"><small>Canais e grupos na lista</small><b>'+ativos.length+'</b><span class="var">'+(R.chats.length-ativos.length)+' fora</span></div>'+
+    '<div class="kpi"><small>Pessoas alcançadas</small><b>'+milharTxt(alcance)+'</b><span class="var">'+milharTxt(R.listas||0)+' listas publicadas</span></div></div>';
+  o+='<div class="card"><h2>Convide donos de canal</h2>'+
+     '<p class="sub">Quanto mais canais entrarem, mais gente vê o @ogarimpobr, que vai sempre em primeiro em todas as listas. Mande este link em grupos de divulgação e para donos de canal.</p>'+
+     (R.convite?'<pre>'+h(R.convite)+'</pre><div class="dupla-b" style="margin-top:10px"><button class="b" id="r_cpconv">Copiar link</button><button class="b sec" id="r_cptexto">Copiar convite</button></div>'
+               :'<div class="aviso">Ainda não sei o nome do bot. Confira em Conexões se o Telegram está ligado.</div>')+
+     '</div>';
+  o+='<div class="card"><h2>Como a lista sai</h2>'+
+     '<div class="chk"><input type="checkbox" id="r_ativo"'+(cfg.ativo?" checked":"")+'><span>Publicar a lista nos canais participantes</span></div>'+
+     '<div class="dupla"><div><label>Horários (separados por vírgula)</label><input id="r_hs" value="'+h((cfg.horarios||[]).join(", "))+'"></div>'+
+     '<div><label>Apagar depois de (horas, 0 = nunca)</label><input type="number" min="0" max="48" id="r_apagar" value="'+h(cfg.apagar_horas)+'"></div></div>'+
+     '<div class="dupla"><div><label>Canais por lista</label><input type="number" min="3" max="20" id="r_qtd" value="'+h(cfg.por_lista)+'"></div>'+
+     '<div><label>Mínimo de membros para aparecer</label><input type="number" min="0" id="r_min" value="'+h(cfg.minimo_membros||0)+'"></div></div>'+
+     '<div class="chk"><input type="checkbox" id="r_meu"'+(cfg.no_meu_canal?" checked":"")+'><span>Publicar a lista também no @ogarimpobr (é a troca que os parceiros esperam; deixa o canal mais confiável para entrarem)</span></div>'+
+     '<button class="b" id="r_salvar">Salvar</button>'+
+     '<button class="b sec" id="r_agora">Publicar a lista agora em todos</button>'+
+     '<p class="sub" style="margin-top:8px">'+(R.fila?R.fila+" canal(is) ainda na fila desta rodada. ":"")+'A lista sai aos poucos, alguns canais a cada 10 minutos, para caber no plano grátis.</p></div>';
+  o+='<div class="card"><h2>Participantes <span class="tag">'+R.chats.length+'</span></h2>';
+  if(!R.chats.length)o+='<p class="vazio">Ninguém ainda. Quando um dono de canal tocar no seu link e me adicionar como administrador, ele aparece aqui e você recebe um aviso no Telegram.</p>';
+  o+=R.chats.map(function(c){
+    var st=c.bloqueado?'<span class="tag no">bloqueado por você</span>':(c.ativo?'<span class="tag ok">na lista</span>':'<span class="tag al">fora: '+h(c.problema||"pausado")+'</span>');
+    return '<div class="item"><div class="topo"><span class="rede-ic telegram">'+REDE_IC.telegram+'</span><div class="cresce">'+
+      '<div class="tit">'+h(c.titulo)+'</div>'+
+      '<div class="sub">'+(c.tipo==="channel"?"canal":"grupo")+' · '+milharTxt(c.membros||0)+' membros · '+h(CATS_REDE[c.categoria]||"sem categoria")+'</div>'+
+      '<div class="sub">'+(c.envios||0)+' listas publicadas'+(c.ultima_em?' · última '+h(quandoTexto(c.ultima_em)):'')+(c.dono_nome?' · dono: '+h(c.dono_nome):'')+'</div>'+
+      '<div class="mini">'+st+'</div></div></div>'+
+      '<div class="acoes">'+(c.link?'<button class="b linha2 sec" data-rabrir="'+h(c.link)+'">Abrir</button>':'')+
+      '<button class="b linha2 '+(c.bloqueado?'':'perigo')+'" data-rbloq="'+h(c.id)+'|'+(c.bloqueado?"0":"1")+'">'+(c.bloqueado?"Desbloquear":"Bloquear")+'</button></div></div>';
+  }).join("");
+  return o+'</div>';
+}
+function milharTxt(n){
+  n=Number(n)||0;
+  if(n>=1000)return (Math.round(n/100)/10).toString().replace(".",",")+" mil";
+  return String(n);
+}
+function ligarLista(){
+  if(!REDE)return;
+  var convite="🚀 Divulgue seu canal ou grupo do Telegram de graça na Lista Garimpo! É só me adicionar como administrador: "+REDE.convite;
+  if(el("r_cpconv"))el("r_cpconv").onclick=function(){copiar(REDE.convite,this);};
+  if(el("r_cptexto"))el("r_cptexto").onclick=function(){copiar(convite,this);};
+  el("r_salvar").onclick=function(){
+    var bt=this;bt.disabled=true;bt.textContent="Salvando...";
+    var cfg={ativo:el("r_ativo").checked,
+      horarios:el("r_hs").value.split(",").map(function(x){return x.trim();}).filter(function(x){return x.length===5&&x.charAt(2)===":";}),
+      apagar_horas:Number(el("r_apagar").value)||0,por_lista:Number(el("r_qtd").value)||12,
+      minimo_membros:Number(el("r_min").value)||0,no_meu_canal:el("r_meu").checked};
+    api("/api/rede/config",{config:cfg}).then(function(){toast("Lista salva");REDE=null;return carregarRede();});
+  };
+  el("r_agora").onclick=function(){
+    if(!confirm("Publicar a lista agora em todos os participantes? Ela sai aos poucos, alguns canais a cada passada."))return;
+    var bt=this;bt.disabled=true;bt.textContent="Publicando...";
+    api("/api/rede/enviar",{}).then(function(r){toast(r.enviados+" já publicada(s)"+(r.fila?", "+r.fila+" na fila":""));REDE=null;return carregarRede();});
+  };
+  var abs=document.querySelectorAll("[data-rabrir]");
+  for(var i=0;i<abs.length;i++)abs[i].onclick=function(){window.open(this.getAttribute("data-rabrir"),"_blank");};
+  var bls=document.querySelectorAll("[data-rbloq]");
+  for(var j=0;j<bls.length;j++)bls[j].onclick=function(){
+    var p=this.getAttribute("data-rbloq").split("|");
+    if(p[1]==="1"&&!confirm("Bloquear este canal? Ele sai da lista e não consegue voltar sozinho."))return;
+    api("/api/rede/chat",{id:p[0],bloqueado:p[1]==="1"}).then(function(){REDE=null;return carregarRede();});
   };
 }
 

@@ -91,3 +91,22 @@ Tudo de graça, com o que o app já tem:
   cada um com o botão que resolve.
 - Na vitrine: selo "em alta" nas 3 mais clicadas, ordem "Mais procurados"
   e as vendas e a nota da Shopee em cada produto garimpado.
+
+## Lista Garimpo (divulgação entre canais)
+
+O @OGarimpoBrBot também funciona como "lista de divulgação", de graça:
+
+1. O dono de um canal ou grupo manda `/start` para o bot (ou toca no link
+   `https://t.me/OGarimpoBrBot?start=lista`) e toca em "Adicionar ao meu
+   canal". O Telegram já pede as permissões certas.
+2. O bot registra o canal, pergunta a categoria ao dono e avisa você.
+3. Nos horários da Lista (padrão 10:00 e 20:00) o bot publica em cada
+   participante uma lista com botões para os outros. O @ogarimpobr vai
+   sempre em primeiro, e o último botão convida novos canais.
+4. A lista anterior é apagada antes da nova (e depois de 6 h, ajustável).
+   Quem tira o bot de administrador sai da lista sozinho.
+
+No app: Mais › Lista (participantes, horários, link de convite, bloquear,
+publicar agora). Em grupos o bot nunca responde conversas, só publica a
+lista. Para caber no plano grátis, a lista sai aos poucos: alguns canais
+a cada 10 minutos.
