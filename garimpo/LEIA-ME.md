@@ -69,7 +69,7 @@ Até lá, o Garimpo faz o resto:
    1080x1350), abre a rede com ela e deixa copiado o que você vai colar:
    o link (para a figurinha do Stories) ou a legenda (Feed e TikTok).
 3. As legendas são feitas para cada rede: chamada para o link da bio,
-   hashtags da categoria e aviso de afiliada. Campanhas antigas ganham
+   hashtags da categoria e aviso de afiliado. Campanhas antigas ganham
    as legendas novas em "Refazer peças com os dados atuais".
 
 ## Robô do lucro (Ajustes › Robô do lucro)

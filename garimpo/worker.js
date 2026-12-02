@@ -1,6 +1,6 @@
 /* =======================================================================
    GARIMPO  —  v2
-   Vitrine + bot do Telegram + central de vendas de afiliada
+   Vitrine + bot do Telegram + central de vendas de afiliado
 
    COLE ESTE ARQUIVO INTEIRO NO WORKER "garimpo" E CLIQUE EM DEPLOY.
 
@@ -154,7 +154,7 @@ function manifesto() {
   return Response.json({
     name: "Garimpo",
     short_name: "Garimpo",
-    description: "Central de vendas de afiliada: ofertas, campanhas, vitrine e comissões.",
+    description: "Central de vendas de afiliado: ofertas, campanhas, vitrine e comissões.",
     start_url: "/app",
     scope: "/",
     display: "standalone",
@@ -658,7 +658,7 @@ function adivinharLoja(link) {
 /* ROBÔ 2 — LINKS: confere o destino e preserva a atribuição da comissão */
 function analisarLink(link, lojaEscolhida) {
   const r = { ok: false, loja: "outra", host: "", aviso: "", link: String(link || "").trim() };
-  if (!r.link) { r.aviso = "Sem link de afiliada."; return r; }
+  if (!r.link) { r.aviso = "Sem link de afiliado."; return r; }
   let u;
   try { u = new URL(r.link); } catch { r.aviso = "O endereço não é um link válido."; return r; }
   if (u.protocol !== "https:" && u.protocol !== "http:") {
@@ -719,7 +719,7 @@ function descontoPct(o) {
 function ofertaPendencias(o, e) {
   const f = [];
   if (!o.nome || o.nome.length < 3) f.push("nome da oferta");
-  if (!o.link) f.push("link de afiliada");
+  if (!o.link) f.push("link de afiliado");
   else if (!o.link_confirmado) f.push("confirmar que o link saiu do painel oficial");
   if (!o.preco) f.push("preço conferido");
   if (!o.categoria) f.push("categoria");
@@ -1110,10 +1110,10 @@ function limparPreco(t) {
 /* =======================================================================
    ROBÔ 3 — CRIAÇÃO
    Uma peça para cada canal, em português natural, sempre identificando
-   que é divulgação de afiliada e usando só o que está confirmado.
+   que é divulgação de afiliado e usando só o que está confirmado.
    ======================================================================= */
 
-/* marcação curta de publicidade no fim dos posts (escolha da dona do canal) */
+/* marcação curta de publicidade no fim dos posts (escolha do dono do canal) */
 const AVISO_AFILIADA = "#publi";
 /* textos antigos, que ainda podem estar em campanhas já montadas */
 const AVISOS_ANTIGOS = [
@@ -1193,7 +1193,7 @@ function pecaPadrao(o, origem, canal, config) {
   }
   l.push(`Loja: ${LOJAS[o.loja] ? LOJAS[o.loja].nome : "loja"} · conferido em ${carimbo(o.consultado_em)}`);
   l.push("");
-  /* vai colado por você no WhatsApp: o link de afiliada direto, que abre a loja sem passar pelo Garimpo */
+  /* vai colado por você no WhatsApp: o link de afiliado direto, que abre a loja sem passar pelo Garimpo */
   l.push(linkComCampanha(o, canal, config || {}));
   l.push("");
   l.push(AVISO_AFILIADA);
@@ -1520,7 +1520,7 @@ function canalEmAutopiloto(e, canal, categoria) {
 
 async function publicarCanal(env, e, campanha, oferta, canal) {
   const origem = e.config.origem || "https://garimpo.diegoperes777.workers.dev";
-  /* o que sai nas redes leva o link de afiliada direto da loja; com o
+  /* o que sai nas redes leva o link de afiliado direto da loja; com o
      Sub_id ligado nos Ajustes, ele carrega o nome do canal */
   const url = linkComCampanha(oferta, canal, e.config);
 
@@ -1838,7 +1838,7 @@ function precisaDeMim(e) {
     if (o.link && !o.link_confirmado) {
       t.push({ acao: "Confirmar link da " + (LOJAS[o.loja] ? LOJAS[o.loja].nome : "loja"), alvo: o.nome, tela: "produtos", id: o.id });
     } else if (!o.link) {
-      t.push({ acao: "Inserir link de afiliada", alvo: o.nome, tela: "produtos", id: o.id });
+      t.push({ acao: "Inserir link de afiliado", alvo: o.nome, tela: "produtos", id: o.id });
     }
     if (o.preco_novo && o.status === "ativa") {
       t.push({ acao: "Conferir preço novo (" + precoBonito(o.preco) + " → " + precoBonito(o.preco_novo) + ")", alvo: o.nome, tela: "ofertas", id: o.id });
@@ -2253,7 +2253,7 @@ async function handleBotao(env, cq, admin) {
   const chatId = String(cq.from && cq.from.id);
   const dados = String(cq.data || "");
   const responder = (t) => tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: t, show_alert: false });
-  if (chatId !== admin) return responder("Só a dona da conta aprova campanhas.");
+  if (chatId !== admin) return responder("Só o dono da conta aprova campanhas.");
 
   const e = await ler(env);
   const [acao, id] = dados.split(":");
@@ -3103,7 +3103,7 @@ main{max-width:1100px;margin:0 auto;padding:16px 12px 8px}
   <span class="ir">${ICO.seta}</span>
 </a></div>
 <footer class="aviso-afiliado">
-  <b>Transparência:</b> os links são de afiliada — eu recebo uma comissão pelas compras feitas por aqui, sem custo a mais para você.
+  <b>Transparência:</b> os links são de afiliado — eu recebo uma comissão pelas compras feitas por aqui, sem custo a mais para você.
   Preço, frete e disponibilidade são confirmados na página da própria loja.
 </footer>
 <button class="subir" id="subir" aria-label="Voltar ao topo">${ICO.topo}</button>
@@ -3312,7 +3312,7 @@ h1{font-family:var(--display);font-size:26px;line-height:1.15;letter-spacing:-.0
     }).join("")}</div></section>` : ""}
 </div>
 <footer class="aviso-afiliado">
-  <b>Transparência:</b> link de afiliada — eu recebo uma comissão pelas compras feitas por aqui, sem custo a mais para você.
+  <b>Transparência:</b> link de afiliado — eu recebo uma comissão pelas compras feitas por aqui, sem custo a mais para você.
 </footer>
 <div class="dock"><div class="ct">
   <div class="vl"><small>${temDesc ? "de " + esc(precoBonito(o.preco_ref)) + " por" : "preço na loja"}</small><b>${precoHTML(o.preco)}</b></div>
@@ -4128,8 +4128,8 @@ function formOferta(){
   o+='<div class="sub" id="f_status2"></div>';
   o+='<label>Nome fácil de localizar na vitrine (o mesmo que você vai falar no vídeo)</label><input id="f_nome" value="'+h(x.nome||"")+'" placeholder="Organizador de Pia">';
   o+='<label>Loja</label><select id="f_loja">'+["shopee","mercadolivre","tiktokshop","outra"].map(function(l){return '<option value="'+l+'"'+(x.loja===l?" selected":"")+'>'+lojaNome(l)+'</option>';}).join("")+'</select>';
-  o+='<label>Link de afiliada (cole exatamente como saiu do painel oficial)</label><input id="f_link" value="'+h(x.link||"")+'" placeholder="https://...">';
-  o+='<div class="chk"><input type="checkbox" id="f_conf"'+(x.link_confirmado?" checked":"")+'><span>Confirmo que gerei este link na minha conta de afiliada, no painel oficial da loja.</span></div>';
+  o+='<label>Link de afiliado (cole exatamente como saiu do painel oficial)</label><input id="f_link" value="'+h(x.link||"")+'" placeholder="https://...">';
+  o+='<div class="chk"><input type="checkbox" id="f_conf"'+(x.link_confirmado?" checked":"")+'><span>Confirmo que gerei este link na minha conta de afiliado, no painel oficial da loja.</span></div>';
   o+='<button class="b sec" id="f_puxar">Puxar nome, preço e foto do link</button>';
   o+='<div class="sub" id="f_status"></div>';
   o+='<div class="dupla"><div><label>Preço conferido</label><input id="f_preco" value="'+h(x.preco||"")+'" placeholder="39,90"></div>'+
@@ -4300,7 +4300,7 @@ function ligarOfertas(){
     var id=this.getAttribute("data-link");
     var of=S.ofertas.filter(function(x){return x.id===id;})[0];
     var lk=linkAfiliado(of,"link");
-    if(!lk){toast("Esta oferta ainda não tem link de afiliada. Toque em Editar e cole o link.",true);return;}
+    if(!lk){toast("Esta oferta ainda não tem link de afiliado. Toque em Editar e cole o link.",true);return;}
     copiar(lk,this);
   };
   var cps=document.querySelectorAll("[data-camp]");
@@ -4435,7 +4435,7 @@ function ligarMarca(){
   var t=el("iratarefas");
   if(t)t.onclick=function(){view="inicio";pintar();window.scrollTo(0,0);};
 }
-/* O link de afiliada que você gerou na loja: abre direto a oferta, sem
+/* O link de afiliado que você gerou na loja: abre direto a oferta, sem
    passar pelo Garimpo. Se o Sub_id estiver ligado nos Ajustes, leva o
    nome do canal, para o relatório da loja dizer de onde veio a venda. */
 function linkAfiliado(o,canal){
@@ -4471,7 +4471,7 @@ function linkDoCanal(c,canal){
   return resto.slice(0,fim);
 }
 /* campanhas antigas levam o link do Garimpo (/ir/...) no texto: na hora
-   de copiar, ele é trocado pelo link de afiliada direto */
+   de copiar, ele é trocado pelo link de afiliado direto */
 function trocarLinkGarimpo(t,c,canal){
   t=String(t||"");
   var marca=S.origem+"/ir/", i=t.indexOf(marca);
