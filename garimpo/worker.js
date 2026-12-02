@@ -1501,7 +1501,9 @@ function canalEmAutopiloto(e, canal, categoria) {
 
 async function publicarCanal(env, e, campanha, oferta, canal) {
   const origem = e.config.origem || "https://garimpo.diegoperes777.workers.dev";
-  const url = linkPublicavel(origem, oferta, canal);
+  /* o que sai nas redes leva o link de afiliada direto da loja; com o
+     Sub_id ligado nos Ajustes, ele carrega o nome do canal */
+  const url = linkComCampanha(oferta, canal, e.config);
 
   if (canal === "vitrine") {
     oferta.status = "ativa";
@@ -2004,7 +2006,7 @@ function textoSelecao(e, lista, origem) {
       ? `💰 De ${precoBonito(o.preco_ref)} por ${precoBonito(o.preco)} (−${descontoPct(o)}%)`
       : `💰 ${precoBonito(o.preco)}`);
     if (o.cupom) l.push(`🎟️ Cupom ${o.cupom}`);
-    l.push(`👉 ${origem}/ir/${o.id}?c=telegram`);
+    l.push(`👉 ${linkComCampanha(o, "telegram", e.config)}`);
     l.push("");
   });
   l.push(AVISO_AFILIADA);
@@ -2306,7 +2308,7 @@ async function atendimento(env, chatId, texto, msg) {
     l.push(AVISO_AFILIADA);
     await tg(env, "sendMessage", {
       chat_id: chatId, text: l.join("\n"), parse_mode: "Markdown",
-      reply_markup: { inline_keyboard: [[{ text: "Abrir na loja", url: linkPublicavel(origem, melhor, "atendimento") }]] },
+      reply_markup: { inline_keyboard: [[{ text: "Abrir na loja", url: linkComCampanha(melhor, "telegram", e.config) }]] },
     });
     return;
   }
