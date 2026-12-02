@@ -1113,7 +1113,30 @@ function limparPreco(t) {
    que é divulgação de afiliada e usando só o que está confirmado.
    ======================================================================= */
 
-const AVISO_AFILIADA = "Divulgação de afiliada: eu recebo uma comissão pelas compras feitas por este link, sem custo a mais para você.";
+/* marcação curta de publicidade no fim dos posts (escolha da dona do canal) */
+const AVISO_AFILIADA = "#publi";
+/* textos antigos, que ainda podem estar em campanhas já montadas */
+const AVISOS_ANTIGOS = [
+  ["Divulgação de afiliada: eu recebo uma comissão pelas compras feitas por este link, sem custo a mais para você.", "#publi"],
+  ["\nLink de afiliada, sem custo a mais para você.", ""],
+  [" É link de afiliada, eu recebo comissão e você não paga nada a mais.", ""],
+];
+function semAvisoAntigo(t) {
+  let r = String(t == null ? "" : t);
+  for (const [velho, novo] of AVISOS_ANTIGOS) r = r.split(velho).join(novo);
+  return r;
+}
+/* aplica em todas as peças de uma campanha (textos, roteiros e legendas) */
+function pecasAtuais(x) {
+  if (typeof x === "string") return semAvisoAntigo(x).split("\n\n#publi\n\n#").join("\n\n#publi #");
+  if (Array.isArray(x)) return x.map(pecasAtuais);
+  if (x && typeof x === "object") {
+    const r = {};
+    for (const k of Object.keys(x)) r[k] = pecasAtuais(x[k]);
+    return r;
+  }
+  return x;
+}
 
 function detalhesTexto(o, limite = 3) {
   const defs = CAMPOS_CATEGORIA[o.categoria] || [];
@@ -1210,7 +1233,7 @@ function roteiroTikTok(o) {
   falas.push({ t: "11-15s", fala: temDescontoVerificavel(o)
       ? `Saiu de ${precoBonito(o.preco_ref)} por ${precoBonito(o.preco)}.`
       : `Está ${precoBonito(o.preco)}.`, cena: "Antes e depois lado a lado." });
-  falas.push({ t: "15-18s", fala: `Procure por "${nomeBusca}" no link da bio. É link de afiliada, eu recebo comissão e você não paga nada a mais.`, cena: "Você olhando para a câmera, produto na mão." });
+  falas.push({ t: "15-18s", fala: `Procure por "${nomeBusca}" no link da bio. Corre que o preço muda rápido.`, cena: "Você olhando para a câmera, produto na mão." });
   return {
     gancho: falas[0].fala,
     legendas: falas.map((f) => `${f.t} — ${f.fala}`),
@@ -1261,9 +1284,7 @@ function legendaInstagram(o) {
     `🔗 Link na bio → procure por "${nomeCurto(o)}"`,
     "📌 Salve este post para achar depois",
     "",
-    AVISO_AFILIADA,
-    "",
-    hashtags(o, "instagram"),
+    AVISO_AFILIADA + " " + hashtags(o, "instagram"),
   ].filter((l) => l !== null).join("\n");
 }
 function legendaTiktok(o) {
@@ -1271,8 +1292,7 @@ function legendaTiktok(o) {
     (o.problema || o.nome) + (o.beneficio ? " — " + o.beneficio : ""),
     linhaPreco(o) + (o.cupom ? ` · cupom ${o.cupom}` : ""),
     `🔗 Link na bio: procure por "${nomeCurto(o)}"`,
-    "Link de afiliada, sem custo a mais para você.",
-    hashtags(o, "tiktok"),
+    AVISO_AFILIADA + " " + hashtags(o, "tiktok"),
   ].join("\n");
 }
 
@@ -1285,9 +1305,8 @@ function pecaInstagram(o) {
     temDescontoVerificavel(o) ? `De ${precoBonito(o.preco_ref)} por ${precoBonito(o.preco)}` : `Preço conferido: ${precoBonito(o.preco)}`,
     "",
     `Procure por "${o.nome}" no link da bio.`,
-    AVISO_AFILIADA,
     "",
-    hashtags(o, "instagram"),
+    AVISO_AFILIADA + " " + hashtags(o, "instagram"),
   ].filter(Boolean).join("\n");
   return {
     reels: { roteiro: r.legendas, cenas: r.cenas, legenda },
@@ -1295,7 +1314,7 @@ function pecaInstagram(o) {
       `Quadro 1: ${o.problema || o.nome}`,
       `Quadro 2: produto em uso — ${o.beneficio || "mostre funcionando"}`,
       `Quadro 3: preço ${precoBonito(o.preco)} + "arrasta" ou figurinha de link`,
-      `Quadro 4: "procure por ${o.nome} no link da bio" + aviso de afiliada`,
+      `Quadro 4: "procure por ${o.nome} no link da bio" + #publi`,
     ],
     carrossel: [
       `Capa: ${o.problema || o.nome}`,
@@ -1513,7 +1532,7 @@ async function publicarCanal(env, e, campanha, oferta, canal) {
   }
 
   if (canal === "telegram") {
-    const legenda = campanha.pecas.telegram.texto;
+    const legenda = semAvisoAntigo(campanha.pecas.telegram.texto);
     const botao = { inline_keyboard: [[{ text: "Ver a oferta na loja", url }]] };
     let r;
     const foto = oferta.foto_file_id || oferta.imagem;
@@ -1541,7 +1560,7 @@ async function publicarCanal(env, e, campanha, oferta, canal) {
 async function avisarHoraDePostar(env, e, campanha, oferta, canal, url) {
   if (!seg(env).token) return false;
   const origem = e.config.origem || "https://garimpo.diegoperes777.workers.dev";
-  const p = campanha.pecas || {};
+  const p = pecasAtuais(campanha.pecas);
   const legenda = canal === "whatsapp" ? (p.whatsapp || {}).texto : ((p[canal] || {}).legenda || "");
   const dica = {
     instagram: "Abra o app, toque em Postar no Stories ou no Feed: a arte sai pronta e a legenda já vai copiada. No Stories, cole o link na figurinha.",
@@ -2356,7 +2375,7 @@ async function handleApi(p, url, request, env, ctx) {
         const div = divulgacaoPorOferta(e);
         return e.ofertas.map((o) => ({ ...o, pendencias: ofertaPendencias(o, e), cliques: cliquesDaOferta(e, o.id), divulgacao: div[o.id] || null }));
       })(),
-      campanhas: e.campanhas.slice(0, 60),
+      campanhas: e.campanhas.slice(0, 60).map((c) => ({ ...c, pecas: pecasAtuais(c.pecas) })),
       fila: e.fila.filter((f) => f.status === "espera" || f.status === "revisar").sort((a, b) => a.quando - b.quando),
       tarefas: precisaDeMim(e),
       comissoes: { total: resumoComissoes(e, 0), mes: resumoComissoes(e, 30), pedidos: e.pedidos.length, ganhos: analiseGanhos(e, 30),
@@ -2623,7 +2642,7 @@ async function mandarPreviaTelegram(env, e, c, o, nota) {
   const texto = [
     ...(nota ? [nota, ""] : []),
     "*Aprovar esta campanha?*", "",
-    c.pecas.telegram.texto, "",
+    semAvisoAntigo(c.pecas.telegram.texto), "",
     `Canais: ${c.canais.map(nomeCanal).join(", ")}`,
     pend.length ? "⚠️ Falta: " + pend.join("; ") : "Tudo conferido.",
   ].join("\n");
@@ -4977,7 +4996,7 @@ function desenharArte(o,formato,destino,foto,icone){
   g.fillStyle=SUAVE;g.font="500 "+(story?28:24)+"px "+INT;
   g.fillText(destino==="link"?"ou procure por “"+nomeCurto(o.nome)+"” na vitrine":"procure por “"+nomeCurto(o.nome)+"” na vitrine",L/2,Y.cta+Y.ctaH+(story?56:42));
   g.fillStyle="#a39b91";g.font="400 "+(story?22:19)+"px "+INT;
-  g.fillText("Link de afiliada: eu recebo comissão, você não paga a mais",L/2,story?Y.aviso+56:Y.aviso);
+  g.fillText("#publi",L/2,story?Y.aviso+56:Y.aviso);
 
   return new Promise(function(ok,falha){
     cv.toBlob(function(bl){bl?ok(bl):falha(new Error("arte"));},"image/png");
